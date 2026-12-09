@@ -73,17 +73,23 @@ public sealed class PluginHost : IPluginHost, IDisposable
         PluginHostLog.HostStart(_logger);
         await _engine.InitializeAsync(cancellationToken);
 
+        // Plugins are loaded in one batch, so the load duration is shared by every plugin it started.
+        var loadStopwatch = Stopwatch.StartNew();
         var loadedCount = await _engine.LoadAllPluginsAsync(cancellationToken);
+        loadStopwatch.Stop();
+
         var status = await _engine.GetStatusAsync();
+        var plugins = (await _engine.PluginLoader.GetAllLoadedPluginsAsync(cancellationToken)).ToList();
 
-        PluginHostLog.PluginHostStarted(_logger, loadedCount, status.InitializedAt);
-
-        // Log each loaded plugin
-        var plugins = await _engine.PluginLoader.GetAllLoadedPluginsAsync(cancellationToken);
         foreach (var plugin in plugins)
         {
-            PluginHostLog.PluginLoaded(_logger, plugin.Id.ToString(), plugin.Name, plugin.Version?.ToString());
+            PluginHostLog.PluginStarted(_logger, plugin.Id.ToString(), plugin.Name, plugin.Version?.ToString(), loadStopwatch.ElapsedMilliseconds);
         }
+
+        var loadedSummary = plugins.Count == 0
+            ? "none"
+            : string.Join(", ", plugins.Select(p => $"{p.Name} {p.Version}"));
+        PluginHostLog.PluginHostStarted(_logger, loadedCount, loadedSummary, status.InitializedAt);
     }
 
     /// <summary>
@@ -171,16 +177,20 @@ public sealed class PluginHost : IPluginHost, IDisposable
             throw new ArgumentException("Plugin ID must be a valid GUID.", nameof(pluginId));
         }
 
+        var correlationId = Guid.NewGuid().ToString();
+
         // Register the operation before checking _isStopping so StopAsync cannot miss it.
         Interlocked.Increment(ref _inFlightCount);
         try
         {
             if (_isStopping)
             {
-                throw new InvalidOperationException("Plugin host is stopping; new plugin operations are rejected.");
+                const string rejectionMessage = "Plugin host is stopping; new plugin operations are rejected.";
+                PluginHostLog.PluginExecutionFailed(_logger, pluginId, correlationId, rejectionMessage);
+                throw new InvalidOperationException(rejectionMessage);
             }
 
-            await ExecuteCoreAsync(pluginId, parsedPluginId, cancellationToken);
+            await ExecuteCoreAsync(pluginId, parsedPluginId, correlationId, cancellationToken);
         }
         finally
         {
@@ -203,10 +213,8 @@ public sealed class PluginHost : IPluginHost, IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private async Task ExecuteCoreAsync(string pluginId, Guid parsedPluginId, CancellationToken cancellationToken)
+    private async Task ExecuteCoreAsync(string pluginId, Guid parsedPluginId, string correlationId, CancellationToken cancellationToken)
     {
-        var correlationId = Guid.NewGuid().ToString();
-
         CancellationToken shutdownToken;
         lock (_lifecycleGate)
         {
@@ -284,14 +292,14 @@ public sealed class PluginHost : IPluginHost, IDisposable
 // Logger messages for PluginHost
 internal static partial class PluginHostLog
 {
-    [LoggerMessage(EventId = 1000, Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Plugin host started. Loaded {LoadedCount} plugins at {StartedAt:O}.")]
-    public static partial void PluginHostStarted(ILogger logger, int loadedCount, DateTimeOffset startedAt);
+    [LoggerMessage(EventId = 1000, Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Plugin host started at {StartedAt:O}. Loaded {LoadedCount} plugin(s): {LoadedPlugins}.")]
+    public static partial void PluginHostStarted(ILogger logger, int loadedCount, string loadedPlugins, DateTimeOffset startedAt);
 
     [LoggerMessage(EventId = 1001, Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Plugin host stopped.")]
     public static partial void PluginHostStopped(ILogger logger);
 
-    [LoggerMessage(EventId = 1002, Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Plugin loaded: {PluginId} ({PluginName}) version {PluginVersion}.")]
-    public static partial void PluginLoaded(ILogger logger, string pluginId, string pluginName, string? pluginVersion);
+    [LoggerMessage(EventId = 1002, Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Plugin started: {PluginId} ({PluginName}) version {PluginVersion} in {ElapsedMilliseconds}ms (batch load).")]
+    public static partial void PluginStarted(ILogger logger, string pluginId, string pluginName, string? pluginVersion, long elapsedMilliseconds);
 
     [LoggerMessage(EventId = 1003, Level = Microsoft.Extensions.Logging.LogLevel.Information, Message = "Plugin unloaded: {PluginId} ({PluginName}) in {ElapsedMilliseconds}ms.")]
     public static partial void PluginUnloaded(ILogger logger, string pluginId, string pluginName, long elapsedMilliseconds);
