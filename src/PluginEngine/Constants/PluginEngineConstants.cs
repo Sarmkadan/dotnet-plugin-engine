@@ -42,6 +42,12 @@ public static class PluginEngineConstants
     public const int DefaultOperationTimeoutMs = 30000;
 
     /// <summary>
+    /// Default grace period in milliseconds that in-flight plugin operations get to finish
+    /// after the host is asked to stop, before shutdown proceeds without them.
+    /// </summary>
+    public const int DefaultShutdownGracePeriodMs = 5000;
+
+    /// <summary>
     /// Default hot reload check interval in milliseconds.
     /// </summary>
     public const int DefaultHotReloadCheckIntervalMs = 5000;
