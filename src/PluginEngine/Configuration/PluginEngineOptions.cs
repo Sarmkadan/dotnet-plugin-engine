@@ -39,6 +39,12 @@ public sealed class PluginEngineOptions
     public int OperationTimeoutMs { get; set; } = PluginEngineConstants.DefaultOperationTimeoutMs;
 
     /// <summary>
+    /// Gets or sets the grace period in milliseconds that in-flight plugin operations get to
+    /// finish after the host is stopped (they are cancelled first). Must be zero or greater.
+    /// </summary>
+    public int ShutdownGracePeriodMs { get; set; } = PluginEngineConstants.DefaultShutdownGracePeriodMs;
+
+    /// <summary>
     /// Gets or sets whether logging is enabled.
     /// </summary>
     public bool EnableLogging { get; set; } = true;
@@ -136,6 +142,11 @@ public sealed class PluginEngineOptions
         if (OperationTimeoutMs <= 0)
         {
             errors.Add("Operation timeout must be greater than 0.");
+        }
+
+        if (ShutdownGracePeriodMs < 0)
+        {
+            errors.Add("Shutdown grace period cannot be negative.");
         }
 
         if (MaxConcurrentPluginLoads <= 0)

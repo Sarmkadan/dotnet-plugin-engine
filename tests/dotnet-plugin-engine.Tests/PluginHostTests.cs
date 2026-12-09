@@ -28,6 +28,7 @@ public class PluginHostTests : IDisposable
     private const int PluginExecutionFailedEventId = 1006;
     private const int HostStartEventId = 1007;
     private const int HostStopEventId = 1008;
+    private const int ShutdownGraceExpiredEventId = 1009;
 
     private readonly Mock<IPluginManagerService> _pluginManagerMock;
     private readonly Mock<IPluginLoaderService> _pluginLoaderMock;
@@ -44,15 +45,25 @@ public class PluginHostTests : IDisposable
         _pluginDirectory = Path.Combine(Path.GetTempPath(), "plugin-host-tests-" + Guid.NewGuid());
         Directory.CreateDirectory(_pluginDirectory);
 
+        _host = BuildHost();
+    }
+
+    private PluginHost BuildHost(int operationTimeoutMs = 30000, int shutdownGracePeriodMs = 5000)
+    {
         var engine = new PluginEngine(
             _pluginManagerMock.Object,
             _pluginLoaderMock.Object,
             Mock.Of<IDependencyResolutionService>(),
             Mock.Of<IVersioningService>(),
             Mock.Of<IHotReloadService>(),
-            new PluginEngineOptions { PluginDirectory = _pluginDirectory });
+            new PluginEngineOptions
+            {
+                PluginDirectory = _pluginDirectory,
+                OperationTimeoutMs = operationTimeoutMs,
+                ShutdownGracePeriodMs = shutdownGracePeriodMs
+            });
 
-        _host = new PluginHost(_logger, engine);
+        return new PluginHost(_logger, engine);
     }
 
     public void Dispose()
@@ -235,6 +246,151 @@ public class PluginHostTests : IDisposable
 
         // Assert - if we got here without exception, the test passes
         Assert.True(true);
+    }
+
+    [Fact]
+    public async Task ExecutePluginAsync_ShouldThrowTimeoutExceptionAndCancelTokenWhenOperationExceedsTimeout()
+    {
+        // Arrange
+        var host = BuildHost(operationTimeoutMs: 50);
+        var plugin = CreatePlugin("Slow Plugin", "1.0.0");
+        CancellationToken observedToken = default;
+        _pluginLoaderMock.Setup(l => l.GetLoadedPluginAsync(plugin.Id, It.IsAny<CancellationToken>()))
+            .Returns<Guid, CancellationToken>((_, ct) =>
+            {
+                observedToken = ct;
+                return WaitUntilCancelledAsync(ct);
+            });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<TimeoutException>(() => host.ExecutePluginAsync(plugin.Id.ToString()));
+
+        Assert.True(observedToken.IsCancellationRequested);
+        AssertLogged(PluginExecutionFailedEventId, plugin.Id.ToString(), "did not complete within 50 ms");
+    }
+
+    [Fact]
+    public async Task StopAsync_ShouldCancelInFlightOperationsAndNotWaitForGracePeriodWhenTheyObserveCancellation()
+    {
+        // Arrange
+        var host = BuildHost(shutdownGracePeriodMs: 5000);
+        var plugin = CreatePlugin("Long Plugin", "1.0.0");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pluginLoaderMock.Setup(l => l.GetLoadedPluginAsync(plugin.Id, It.IsAny<CancellationToken>()))
+            .Returns<Guid, CancellationToken>((_, ct) =>
+            {
+                entered.TrySetResult();
+                return WaitUntilCancelledAsync(ct);
+            });
+        SetupEmptyShutdown();
+
+        var execution = host.ExecutePluginAsync(plugin.Id.ToString());
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Act
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        stopwatch.Stop();
+
+        // Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4), $"StopAsync waited {stopwatch.Elapsed} instead of completing once the operation observed cancellation.");
+        _pluginManagerMock.Verify(m => m.ShutdownAsync(It.IsAny<CancellationToken>()), Times.Once);
+        AssertLogged(PluginHostStoppedEventId);
+    }
+
+    [Fact]
+    public async Task StopAsync_ShouldForceShutdownWhenOperationIgnoresCancellationPastGracePeriod()
+    {
+        // Arrange
+        var host = BuildHost(shutdownGracePeriodMs: 50);
+        var plugin = CreatePlugin("Stubborn Plugin", "1.0.0");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pluginLoaderMock.Setup(l => l.GetLoadedPluginAsync(plugin.Id, It.IsAny<CancellationToken>()))
+            .Returns<Guid, CancellationToken>(async (_, _) =>
+            {
+                entered.TrySetResult();
+                // Deliberately ignores the cancellation token until the test releases it.
+                await release.Task;
+                return plugin;
+            });
+        SetupEmptyShutdown();
+
+        var execution = host.ExecutePluginAsync(plugin.Id.ToString());
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            // Act
+            await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Assert: shutdown proceeded without waiting for the stuck operation.
+            _pluginManagerMock.Verify(m => m.ShutdownAsync(It.IsAny<CancellationToken>()), Times.Once);
+            AssertLogged(PluginHostStoppedEventId);
+            AssertLogged(ShutdownGraceExpiredEventId, "50ms", "1 plugin operation(s)");
+            Assert.False(execution.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        // The abandoned operation still sees the cancelled token when it resumes.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task ExecutePluginAsync_ShouldRejectNewOperationsOnceHostIsStopping()
+    {
+        // Arrange
+        var host = BuildHost();
+        SetupEmptyShutdown();
+        await host.StopAsync();
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            host.ExecutePluginAsync(Guid.NewGuid().ToString()));
+        _pluginLoaderMock.Verify(l => l.GetLoadedPluginAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task StartAsync_ShouldAcceptOperationsAgainAfterStop()
+    {
+        // Arrange
+        var host = BuildHost();
+        var plugin = CreatePlugin("Restarted Plugin", "1.0.0");
+        SetupEmptyShutdown();
+        await host.StopAsync();
+
+        _pluginManagerMock.Setup(m => m.InitializeAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        _pluginLoaderMock.Setup(l => l.LoadPluginsFromDirectoryAsync(_pluginDirectory, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<Plugin>());
+        _pluginManagerMock.Setup(m => m.GetStatusAsync())
+            .ReturnsAsync(new PluginManagerStatus { IsInitialized = true, InitializedAt = DateTime.UtcNow });
+        _pluginLoaderMock.Setup(l => l.GetLoadedPluginAsync(plugin.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(plugin);
+        await host.StartAsync();
+
+        // Act
+        await host.ExecutePluginAsync(plugin.Id.ToString());
+
+        // Assert
+        AssertLogged(PluginExecutedEventId, plugin.Id.ToString());
+    }
+
+    private void SetupEmptyShutdown()
+    {
+        _pluginLoaderMock.Setup(l => l.GetAllLoadedPluginsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<Plugin>());
+        _pluginManagerMock.Setup(m => m.ShutdownAsync(It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+    }
+
+    private static async Task<Plugin?> WaitUntilCancelledAsync(CancellationToken cancellationToken)
+    {
+        await Task.Delay(Timeout.Infinite, cancellationToken);
+        return null;
     }
 
     private static Plugin CreatePlugin(string name, string version) => new()
