@@ -5,6 +5,7 @@
 // =============================================================================
 
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.Loader;
 
 namespace PluginEngine.Services.Implementations;
@@ -15,10 +16,13 @@ namespace PluginEngine.Services.Implementations;
 /// </summary>
 public sealed partial class PluginLoader : IDisposable
 {
+    private const int MaxLeakCheckCollectionPasses = 3;
+
     private readonly ILogger<PluginLoader> _logger;
     private readonly IOptions<PluginEngineOptions> _options;
     private readonly ConcurrentDictionary<Guid, AssemblyLoadContext> _loadContexts = new();
     private readonly ConcurrentDictionary<Guid, Assembly> _loadedAssemblies = new();
+    private readonly ConcurrentDictionary<Guid, Func<AssemblyLoadContext, AssemblyName, Assembly?>> _resolvingHandlers = new();
     private bool _disposed;
 
     /// <summary>
@@ -47,6 +51,8 @@ public sealed partial class PluginLoader : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(assemblyPath);
 
+        using var scope = BeginPluginScope(pluginId);
+
         if (_loadContexts.ContainsKey(pluginId))
         {
             LogPluginAlreadyLoaded(_logger, pluginId);
@@ -61,6 +67,10 @@ public sealed partial class PluginLoader : IDisposable
 
         var startedAt = Stopwatch.GetTimestamp();
         var context = new AssemblyLoadContext($"Plugin-{pluginId}", isCollectible: true);
+        LogContextCreated(_logger, pluginId, context.Name ?? string.Empty);
+        Func<AssemblyLoadContext, AssemblyName, Assembly?> handler = (_, name) => OnAssemblyResolving(pluginId, name);
+        context.Resolving += handler;
+        _resolvingHandlers[pluginId] = handler;
         try
         {
             var assembly = context.LoadFromAssemblyPath(fullPath);
@@ -77,6 +87,8 @@ public sealed partial class PluginLoader : IDisposable
         }
         catch (Exception ex) when (ex is not PluginLoadException)
         {
+            context.Resolving -= handler;
+            _resolvingHandlers.TryRemove(pluginId, out _);
             context.Unload();
             LogPluginLoadFailed(
                 _logger,
@@ -98,17 +110,87 @@ public sealed partial class PluginLoader : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (!_loadContexts.TryRemove(pluginId, out var context))
+        using var scope = BeginPluginScope(pluginId);
+        var startedAt = Stopwatch.GetTimestamp();
+
+        if (!TryUnloadContext(pluginId, out var contextRef, out var contextName))
         {
             LogNoLoadContext(_logger, pluginId);
             return false;
         }
 
-        _loadedAssemblies.TryRemove(pluginId, out _);
-        context.Unload();
-        LogContextUnloaded(_logger, pluginId);
+        DetectContextLeak(pluginId, contextName, contextRef);
+        LogContextUnloaded(_logger, pluginId, contextName, Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
         return true;
     }
+
+    /// <summary>
+    /// Removes the context for <paramref name="pluginId"/>, requests its unload, and returns a weak
+    /// reference used for leak detection. Kept separate so that no strong reference to the context
+    /// survives in the caller's frame when the collection passes run.
+    /// </summary>
+    private bool TryUnloadContext(Guid pluginId, out WeakReference<AssemblyLoadContext>? contextRef, out string contextName)
+    {
+        if (!_loadContexts.TryRemove(pluginId, out var context))
+        {
+            contextRef = null;
+            contextName = string.Empty;
+            return false;
+        }
+
+        _loadedAssemblies.TryRemove(pluginId, out _);
+        contextName = context.Name ?? string.Empty;
+        LogUnloadInitiated(_logger, pluginId, contextName);
+        // Remove the Resolving event handler to allow the context to be collected
+        if (_resolvingHandlers.TryRemove(pluginId, out var handler))
+        {
+            context.Resolving -= handler;
+        }
+        context.Unload();
+        contextRef = new WeakReference<AssemblyLoadContext>(context);
+        return true;
+    }
+
+    /// <summary>
+    /// Forces up to <see cref="MaxLeakCheckCollectionPasses"/> garbage collections and logs whether the unloaded
+    /// context was reclaimed. A context that survives is logged as a suspected leak; this usually means something
+    /// still holds a strong reference to a type or assembly from the plugin.
+    /// </summary>
+    private void DetectContextLeak(Guid pluginId, string contextName, WeakReference<AssemblyLoadContext>? contextRef)
+    {
+        if (contextRef is null)
+        {
+            return;
+        }
+
+        for (var pass = 1; pass <= MaxLeakCheckCollectionPasses; pass++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+
+            if (!contextRef.TryGetTarget(out _))
+            {
+                LogContextReleased(_logger, pluginId, contextName, pass);
+                return;
+            }
+        }
+
+        LogContextLeakSuspected(_logger, pluginId, contextName, MaxLeakCheckCollectionPasses);
+    }
+
+    /// <summary>
+    /// Handles an assembly request that the plugin's load context could not satisfy itself.
+    /// The context never supplies assemblies, so this always reports a miss.
+    /// </summary>
+    private Assembly? OnAssemblyResolving(Guid pluginId, AssemblyName name)
+    {
+        using var scope = BeginPluginScope(pluginId);
+        LogAssemblyResolutionMiss(_logger, pluginId, name.FullName);
+        return null;
+    }
+
+    private IDisposable? BeginPluginScope(Guid pluginId) =>
+        _logger.BeginScope(new Dictionary<string, object> { ["PluginId"] = pluginId });
 
     /// <summary>
     /// Returns the assembly loaded for <paramref name="pluginId"/>, or <c>null</c> if none is loaded.
@@ -164,9 +246,13 @@ public sealed partial class PluginLoader : IDisposable
 
         foreach (var (id, context) in _loadContexts)
         {
+            using var scope = BeginPluginScope(id);
+            var startedAt = Stopwatch.GetTimestamp();
             try
             {
+                LogUnloadInitiated(_logger, id, context.Name ?? string.Empty);
                 context.Unload();
+                LogContextUnloaded(_logger, id, context.Name ?? string.Empty, Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
             }
             catch (Exception ex)
             {
@@ -195,8 +281,8 @@ public sealed partial class PluginLoader : IDisposable
     private static partial void LogNoLoadContext(ILogger logger, Guid pluginId);
 
     [LoggerMessage(EventId = 5, Level = Microsoft.Extensions.Logging.LogLevel.Information,
-        Message = "Unloaded context for plugin {PluginId}.")]
-    private static partial void LogContextUnloaded(ILogger logger, Guid pluginId);
+        Message = "Unload completed for plugin {PluginId} (context {ContextName}) in {DurationMs} ms.")]
+    private static partial void LogContextUnloaded(ILogger logger, Guid pluginId, string contextName, double durationMs);
 
     [LoggerMessage(EventId = 6, Level = Microsoft.Extensions.Logging.LogLevel.Information,
         Message = "Plugin discovery started in {Dir}.")]
@@ -213,4 +299,24 @@ public sealed partial class PluginLoader : IDisposable
     [LoggerMessage(EventId = 9, Level = Microsoft.Extensions.Logging.LogLevel.Error,
         Message = "Error unloading context for plugin {PluginId} during dispose.")]
     private static partial void LogUnloadDuringDisposeFailed(ILogger logger, Guid pluginId, Exception exception);
+
+    [LoggerMessage(EventId = 10, Level = Microsoft.Extensions.Logging.LogLevel.Debug,
+        Message = "Created collectible load context {ContextName} for plugin {PluginId}.")]
+    private static partial void LogContextCreated(ILogger logger, Guid pluginId, string contextName);
+
+    [LoggerMessage(EventId = 11, Level = Microsoft.Extensions.Logging.LogLevel.Debug,
+        Message = "Assembly resolution miss for {AssemblyName} in load context of plugin {PluginId}; no resolver supplied it.")]
+    private static partial void LogAssemblyResolutionMiss(ILogger logger, Guid pluginId, string assemblyName);
+
+    [LoggerMessage(EventId = 12, Level = Microsoft.Extensions.Logging.LogLevel.Information,
+        Message = "Unload initiated for plugin {PluginId} (context {ContextName}).")]
+    private static partial void LogUnloadInitiated(ILogger logger, Guid pluginId, string contextName);
+
+    [LoggerMessage(EventId = 13, Level = Microsoft.Extensions.Logging.LogLevel.Information,
+        Message = "Leak check passed: context {ContextName} for plugin {PluginId} was released after {Passes} collection pass(es).")]
+    private static partial void LogContextReleased(ILogger logger, Guid pluginId, string contextName, int passes);
+
+    [LoggerMessage(EventId = 14, Level = Microsoft.Extensions.Logging.LogLevel.Warning,
+        Message = "Possible leak: context {ContextName} for plugin {PluginId} is still alive after {Passes} collection pass(es).")]
+    private static partial void LogContextLeakSuspected(ILogger logger, Guid pluginId, string contextName, int passes);
 }
