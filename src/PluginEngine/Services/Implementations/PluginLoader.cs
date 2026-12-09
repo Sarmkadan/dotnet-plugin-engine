@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Diagnostics;
 using System.Runtime.Loader;
 
 namespace PluginEngine.Services.Implementations;
@@ -12,7 +13,7 @@ namespace PluginEngine.Services.Implementations;
 /// Handles low-level assembly loading into isolated <see cref="AssemblyLoadContext"/> instances,
 /// providing assembly resolution and safe unloading with collectibility support.
 /// </summary>
-public sealed class PluginLoader : IDisposable
+public sealed partial class PluginLoader : IDisposable
 {
     private readonly ILogger<PluginLoader> _logger;
     private readonly IOptions<PluginEngineOptions> _options;
@@ -48,7 +49,7 @@ public sealed class PluginLoader : IDisposable
 
         if (_loadContexts.ContainsKey(pluginId))
         {
-            _logger.LogWarning("Plugin {PluginId} already has a load context; unload it first.", pluginId);
+            LogPluginAlreadyLoaded(_logger, pluginId);
             throw new PluginLoadException($"Plugin {pluginId} is already loaded.");
         }
 
@@ -58,8 +59,7 @@ public sealed class PluginLoader : IDisposable
             throw new PluginLoadException($"Assembly not found: {fullPath}");
         }
 
-        _logger.LogInformation("Loading assembly for plugin {PluginId} from {Path}.", pluginId, fullPath);
-
+        var startedAt = Stopwatch.GetTimestamp();
         var context = new AssemblyLoadContext($"Plugin-{pluginId}", isCollectible: true);
         try
         {
@@ -67,13 +67,23 @@ public sealed class PluginLoader : IDisposable
             _loadContexts[pluginId] = context;
             _loadedAssemblies[pluginId] = assembly;
 
-            _logger.LogInformation("Loaded assembly {AssemblyName} for plugin {PluginId}.", assembly.FullName, pluginId);
+            LogPluginLoaded(
+                _logger,
+                pluginId,
+                assembly.GetName().Version,
+                fullPath,
+                Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
             return assembly;
         }
         catch (Exception ex) when (ex is not PluginLoadException)
         {
             context.Unload();
-            _logger.LogError(ex, "Failed to load assembly for plugin {PluginId}.", pluginId);
+            LogPluginLoadFailed(
+                _logger,
+                pluginId,
+                fullPath,
+                Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds,
+                ex);
             throw new PluginLoadException($"Failed to load assembly from {fullPath}.", ex);
         }
     }
@@ -90,13 +100,13 @@ public sealed class PluginLoader : IDisposable
 
         if (!_loadContexts.TryRemove(pluginId, out var context))
         {
-            _logger.LogWarning("No load context found for plugin {PluginId}.", pluginId);
+            LogNoLoadContext(_logger, pluginId);
             return false;
         }
 
         _loadedAssemblies.TryRemove(pluginId, out _);
         context.Unload();
-        _logger.LogInformation("Unloaded context for plugin {PluginId}.", pluginId);
+        LogContextUnloaded(_logger, pluginId);
         return true;
     }
 
@@ -122,14 +132,18 @@ public sealed class PluginLoader : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
 
         var dir = Path.GetFullPath(directoryPath);
+        LogDiscoveryStarted(_logger, dir);
+
+        var startedAt = Stopwatch.GetTimestamp();
         if (!Directory.Exists(dir))
         {
-            _logger.LogWarning("Plugin directory does not exist: {Dir}.", dir);
+            LogDirectoryMissing(_logger, dir);
+            LogDiscoveryFinished(_logger, dir, 0, Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
             return [];
         }
 
         var files = Directory.GetFiles(dir, "*.dll", SearchOption.AllDirectories);
-        _logger.LogInformation("Discovered {Count} assemblies in {Dir}.", files.Length, dir);
+        LogDiscoveryFinished(_logger, dir, files.Length, Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
         return files;
     }
 
@@ -156,11 +170,47 @@ public sealed class PluginLoader : IDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error unloading context for plugin {PluginId} during dispose.", id);
+                LogUnloadDuringDisposeFailed(_logger, id, ex);
             }
         }
 
         _loadContexts.Clear();
         _loadedAssemblies.Clear();
     }
+
+    [LoggerMessage(EventId = 1, Level = Microsoft.Extensions.Logging.LogLevel.Warning,
+        Message = "Plugin {PluginId} already has a load context; unload it first.")]
+    private static partial void LogPluginAlreadyLoaded(ILogger logger, Guid pluginId);
+
+    [LoggerMessage(EventId = 2, Level = Microsoft.Extensions.Logging.LogLevel.Information,
+        Message = "Plugin {PluginId} version {Version} loaded from {Path} in {DurationMs} ms.")]
+    private static partial void LogPluginLoaded(ILogger logger, Guid pluginId, Version? version, string path, double durationMs);
+
+    [LoggerMessage(EventId = 3, Level = Microsoft.Extensions.Logging.LogLevel.Error,
+        Message = "Failed to load plugin {PluginId} from {Path} after {DurationMs} ms.")]
+    private static partial void LogPluginLoadFailed(ILogger logger, Guid pluginId, string path, double durationMs, Exception exception);
+
+    [LoggerMessage(EventId = 4, Level = Microsoft.Extensions.Logging.LogLevel.Warning,
+        Message = "No load context found for plugin {PluginId}.")]
+    private static partial void LogNoLoadContext(ILogger logger, Guid pluginId);
+
+    [LoggerMessage(EventId = 5, Level = Microsoft.Extensions.Logging.LogLevel.Information,
+        Message = "Unloaded context for plugin {PluginId}.")]
+    private static partial void LogContextUnloaded(ILogger logger, Guid pluginId);
+
+    [LoggerMessage(EventId = 6, Level = Microsoft.Extensions.Logging.LogLevel.Information,
+        Message = "Plugin discovery started in {Dir}.")]
+    private static partial void LogDiscoveryStarted(ILogger logger, string dir);
+
+    [LoggerMessage(EventId = 7, Level = Microsoft.Extensions.Logging.LogLevel.Information,
+        Message = "Plugin discovery finished in {Dir}: {Count} assemblies found in {DurationMs} ms.")]
+    private static partial void LogDiscoveryFinished(ILogger logger, string dir, int count, double durationMs);
+
+    [LoggerMessage(EventId = 8, Level = Microsoft.Extensions.Logging.LogLevel.Warning,
+        Message = "Plugin directory does not exist: {Dir}.")]
+    private static partial void LogDirectoryMissing(ILogger logger, string dir);
+
+    [LoggerMessage(EventId = 9, Level = Microsoft.Extensions.Logging.LogLevel.Error,
+        Message = "Error unloading context for plugin {PluginId} during dispose.")]
+    private static partial void LogUnloadDuringDisposeFailed(ILogger logger, Guid pluginId, Exception exception);
 }
