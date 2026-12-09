@@ -21,7 +21,7 @@ public class PluginHostTests : IDisposable
     // Event IDs used by PluginHostLog (internal, so asserted by value here).
     private const int PluginHostStartedEventId = 1000;
     private const int PluginHostStoppedEventId = 1001;
-    private const int PluginLoadedEventId = 1002;
+    private const int PluginStartedEventId = 1002;
     private const int PluginUnloadedEventId = 1003;
     private const int PluginUnloadFailedEventId = 1004;
     private const int PluginExecutedEventId = 1005;
@@ -104,9 +104,118 @@ public class PluginHostTests : IDisposable
 
         // Verify logging
         AssertLogged(HostStartEventId);
-        AssertLogged(PluginHostStartedEventId, "Loaded 2 plugins");
-        AssertLogged(PluginLoadedEventId, plugin1.Id.ToString(), "Test Plugin 1", "1.0.0");
-        AssertLogged(PluginLoadedEventId, plugin2.Id.ToString(), "Test Plugin 2", "2.0.0");
+        AssertLogged(PluginStartedEventId, plugin1.Id.ToString(), "Test Plugin 1", "1.0.0");
+        AssertLogged(PluginStartedEventId, plugin2.Id.ToString(), "Test Plugin 2", "2.0.0");
+        AssertLogged(PluginHostStartedEventId, "Loaded 2 plugin(s)", "Test Plugin 1 1.0.0", "Test Plugin 2 2.0.0");
+    }
+
+    [Fact]
+    public async Task StartAsync_ShouldLogPerPluginStartWithDuration()
+    {
+        // Arrange
+        var plugin = CreatePlugin("Timed Plugin", "1.2.3");
+        SetupStartup(new[] { plugin });
+
+        // Act
+        await _host.StartAsync();
+
+        // Assert
+        var started = Assert.Single(_logger.Entries, e => e.EventId.Id == PluginStartedEventId);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Information, started.Level);
+        Assert.Matches(@"in \d+ms", started.Message);
+    }
+
+    [Fact]
+    public async Task StartAsync_ShouldLogSummaryWithNoneWhenNoPluginsLoad()
+    {
+        // Arrange
+        SetupStartup(Array.Empty<Plugin>());
+
+        // Act
+        await _host.StartAsync();
+
+        // Assert
+        AssertLogged(PluginHostStartedEventId, "Loaded 0 plugin(s): none");
+        Assert.DoesNotContain(_logger.Entries, e => e.EventId.Id == PluginStartedEventId);
+    }
+
+    [Fact]
+    public async Task StopAsync_ShouldLogUnloadDurationForEachPlugin()
+    {
+        // Arrange
+        var plugin = CreatePlugin("Test Plugin 1", "1.0.0");
+        _pluginLoaderMock.Setup(l => l.GetAllLoadedPluginsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { plugin });
+        _pluginLoaderMock.Setup(l => l.UnloadPluginAsync(plugin.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        _pluginManagerMock.Setup(m => m.ShutdownAsync(It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
+        // Act
+        await _host.StopAsync();
+
+        // Assert
+        var unloaded = Assert.Single(_logger.Entries, e => e.EventId.Id == PluginUnloadedEventId);
+        Assert.Matches(@"in \d+ms\.$", unloaded.Message);
+    }
+
+    [Fact]
+    public async Task ExecutePluginAsync_ShouldLogFailureAtErrorLevelWithCorrelationId()
+    {
+        // Arrange
+        var pluginId = Guid.NewGuid();
+        _pluginLoaderMock.Setup(l => l.GetLoadedPluginAsync(pluginId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Plugin?)null);
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _host.ExecutePluginAsync(pluginId.ToString()));
+
+        // Assert
+        var failure = Assert.Single(_logger.Entries, e => e.EventId.Id == PluginExecutionFailedEventId);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Error, failure.Level);
+        Assert.True(Guid.TryParse(ExtractCorrelationId(failure.Message), out _));
+    }
+
+    [Fact]
+    public async Task ExecutePluginAsync_ShouldLogCorrelationIdWhenRejectedWhileStopping()
+    {
+        // Arrange
+        SetupEmptyShutdown();
+        await _host.StopAsync();
+        _logger.Entries.Clear();
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _host.ExecutePluginAsync(Guid.NewGuid().ToString()));
+
+        // Assert
+        var failure = Assert.Single(_logger.Entries, e => e.EventId.Id == PluginExecutionFailedEventId);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Error, failure.Level);
+        Assert.Contains("is stopping", failure.Message, StringComparison.Ordinal);
+        Assert.True(Guid.TryParse(ExtractCorrelationId(failure.Message), out _));
+    }
+
+    [Fact]
+    public async Task ExecutePluginAsync_ShouldUseDistinctCorrelationIdsPerCall()
+    {
+        // Arrange
+        var pluginId = Guid.NewGuid();
+        _pluginLoaderMock.Setup(l => l.GetLoadedPluginAsync(pluginId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Plugin?)null);
+
+        // Act
+        for (var i = 0; i < 2; i++)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => _host.ExecutePluginAsync(pluginId.ToString()));
+        }
+
+        // Assert
+        var ids = _logger.Entries
+            .Where(e => e.EventId.Id == PluginExecutionFailedEventId)
+            .Select(e => ExtractCorrelationId(e.Message))
+            .ToList();
+        Assert.Equal(2, ids.Count);
+        Assert.NotEqual(ids[0], ids[1]);
     }
 
     [Fact]
@@ -379,6 +488,24 @@ public class PluginHostTests : IDisposable
         AssertLogged(PluginExecutedEventId, plugin.Id.ToString());
     }
 
+    private void SetupStartup(IReadOnlyCollection<Plugin> plugins)
+    {
+        _pluginManagerMock.Setup(m => m.InitializeAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        _pluginLoaderMock.Setup(l => l.LoadPluginsFromDirectoryAsync(_pluginDirectory, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(plugins.ToArray());
+        _pluginManagerMock.Setup(m => m.GetStatusAsync())
+            .ReturnsAsync(new PluginManagerStatus { IsInitialized = true, InitializedAt = DateTime.UtcNow });
+        _pluginLoaderMock.Setup(l => l.GetAllLoadedPluginsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(plugins.ToArray());
+    }
+
+    private static string ExtractCorrelationId(string message)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(message, @"correlation ID ([^\s.]+)");
+        Assert.True(match.Success, $"No correlation ID found in: {message}");
+        return match.Groups[1].Value;
+    }
+
     private void SetupEmptyShutdown()
     {
         _pluginLoaderMock.Setup(l => l.GetAllLoadedPluginsAsync(It.IsAny<CancellationToken>()))
@@ -408,11 +535,16 @@ public class PluginHostTests : IDisposable
     }
 
     /// <summary>
-    /// Captures log entries so tests can assert on the messages emitted by <see cref="PluginHostLog"/>.
+    /// A single captured log entry.
+    /// </summary>
+    private sealed record LogEntry(Microsoft.Extensions.Logging.LogLevel Level, EventId EventId, string Message);
+
+    /// <summary>
+    /// Fake logger that captures log entries so tests can assert on the messages emitted by <see cref="PluginHostLog"/>.
     /// </summary>
     private sealed class CapturingLogger : ILogger<PluginHost>
     {
-        public List<(EventId EventId, string Message)> Entries { get; } = new();
+        public List<LogEntry> Entries { get; } = new();
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -421,7 +553,7 @@ public class PluginHostTests : IDisposable
         public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            Entries.Add((eventId, formatter(state, exception)));
+            Entries.Add(new LogEntry(logLevel, eventId, formatter(state, exception)));
         }
     }
 }
