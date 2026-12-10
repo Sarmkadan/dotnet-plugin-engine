@@ -39,8 +39,12 @@ public static class PluginEventPublisherExtensions
     /// <typeparam name="T">The type of plugin event to publish.</typeparam>
     /// <param name="publisher">The event publisher instance.</param>
     /// <param name="events">The collection of events to publish.</param>
+    /// <param name="cancellationToken">
+    /// Stops the batch when cancelled. Events not yet dispatched are skipped; events already dispatched are awaited.
+    /// </param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="publisher"/> or <paramref name="events"/> is null.</exception>
-    public static async Task PublishBatchAsync<T>(this PluginEventPublisher publisher, IEnumerable<T> events) where T : IPluginEvent
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is cancelled before the batch completes.</exception>
+    public static async Task PublishBatchAsync<T>(this PluginEventPublisher publisher, IEnumerable<T> events, CancellationToken cancellationToken = default) where T : IPluginEvent
     {
         ArgumentNullException.ThrowIfNull(publisher);
         ArgumentNullException.ThrowIfNull(events);
@@ -54,10 +58,16 @@ public static class PluginEventPublisherExtensions
         var tasks = new List<Task>(eventList.Count);
         foreach (var @event in eventList)
         {
-            tasks.Add(publisher.PublishAsync(@event));
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            tasks.Add(publisher.PublishAsync(@event, cancellationToken));
         }
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     /// <summary>

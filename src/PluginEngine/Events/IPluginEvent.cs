@@ -41,7 +41,10 @@ public interface IPluginEventHandler<T> where T : IPluginEvent
     /// <summary>
     /// Handles an event.
     /// </summary>
-    Task HandleAsync(T @event);
+    /// <param name="event">The event to handle.</param>
+    /// <param name="cancellationToken">Signals that handling should stop early, for example during shutdown or plugin unload.</param>
+    /// <returns>A task that completes when the event has been handled.</returns>
+    Task HandleAsync(T @event, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -52,7 +55,14 @@ public interface IPluginEventPublisher
     /// <summary>
     /// Publishes an event to all subscribers.
     /// </summary>
-    Task PublishAsync<T>(T @event) where T : IPluginEvent;
+    /// <typeparam name="T">The type of event to publish.</typeparam>
+    /// <param name="event">The event to publish.</param>
+    /// <param name="cancellationToken">
+    /// Stops dispatch when cancelled. Subscribers registered with a cancellation-aware handler receive this token.
+    /// </param>
+    /// <returns>A task that completes when all handlers have finished.</returns>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is cancelled before or during dispatch.</exception>
+    Task PublishAsync<T>(T @event, CancellationToken cancellationToken = default) where T : IPluginEvent;
 
     /// <summary>
     /// Gets publisher statistics for monitoring.

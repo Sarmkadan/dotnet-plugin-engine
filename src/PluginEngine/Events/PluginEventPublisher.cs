@@ -40,6 +40,9 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
     /// </summary>
     /// <typeparam name="T">The type of event to publish.</typeparam>
     /// <param name="event">The event to publish.</param>
+    /// <param name="cancellationToken">
+    /// Stops dispatch when cancelled. Handlers not yet invoked are skipped, and cancellation-aware handlers receive this token.
+    /// </param>
     /// <exception cref="AggregateException">
     /// Thrown when one or more event handlers fail. The <see cref="AggregateException.InnerExceptions"/>
     /// property contains all exceptions thrown by individual handlers.
@@ -48,6 +51,10 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
     /// Thrown when attempting to publish an event of a type that is already being published,
     /// indicating a re-entrant event publishing loop.
     /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// Thrown when <paramref name="cancellationToken"/> is cancelled before or during dispatch, including when a handler
+    /// observes the token and cancels. Cancellation is not treated as a handler failure and is not logged as an error.
+    /// </exception>
     /// <remarks>
     /// If a handler throws an exception, the publisher catches it and continues dispatching to remaining subscribers.
     /// All exceptions are collected and thrown as an <see cref="AggregateException"/> after all handlers have been invoked.
@@ -55,10 +62,12 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
     /// Re-entrant publishing is prevented to avoid infinite recursion when error handlers themselves
     /// publish events that could trigger the same error handlers.
     /// </remarks>
-    public async Task PublishAsync<T>(T @event) where T : IPluginEvent
+    public async Task PublishAsync<T>(T @event, CancellationToken cancellationToken = default) where T : IPluginEvent
     {
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             Interlocked.Increment(ref _eventsPublished);
 
             var eventType = typeof(T);
@@ -102,17 +111,26 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
 
                 foreach (var handler in handlers)
                 {
-                    if (handler is Func<T, Task> asyncHandler)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    try
                     {
-                        try
+                        var invocation = handler switch
                         {
-                            tasks.Add(asyncHandler(@event));
-                        }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
+                            Func<T, Task> asyncHandler => asyncHandler(@event),
+                            Func<T, CancellationToken, Task> cancellableHandler => cancellableHandler(@event, cancellationToken),
+                            _ => null
+                        };
+
+                        if (invocation is not null)
                         {
-                            _logger.LogError(ex, "Handler registration threw exception for event: {EventType}", @event.EventType);
-                            exceptions.Add(ex);
+                            tasks.Add(invocation);
                         }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogError(ex, "Handler registration threw exception for event: {EventType}", @event.EventType);
+                        exceptions.Add(ex);
                     }
                 }
 
@@ -175,6 +193,11 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
             // Handler failures are surfaced to the caller; they are already logged above.
             throw;
         }
+        catch (OperationCanceledException)
+        {
+            // Cancellation requested by the caller is surfaced, not logged as a publishing error.
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error publishing event: {EventType}", @event?.EventType ?? typeof(T).Name);
@@ -188,19 +211,23 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
     {
         ArgumentNullException.ThrowIfNull(handler);
 
-        lock (_subscribersLock)
-        {
-            var eventType = typeof(T);
+        AddHandler(typeof(T), handler);
+    }
 
-            if (!_subscribers.TryGetValue(eventType, out var handlers))
-            {
-                handlers = [];
-                _subscribers[eventType] = handlers;
-            }
+    /// <summary>
+    /// Registers a cancellation-aware subscriber for an event type.
+    /// </summary>
+    /// <typeparam name="T">The type of event to subscribe to.</typeparam>
+    /// <param name="handler">
+    /// The handler to invoke. It receives the cancellation token passed to <see cref="PublishAsync{T}"/>,
+    /// so long-running work can stop during shutdown or plugin unload.
+    /// </param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="handler"/> is <see langword="null"/>.</exception>
+    public void Subscribe<T>(Func<T, CancellationToken, Task> handler) where T : IPluginEvent
+    {
+        ArgumentNullException.ThrowIfNull(handler);
 
-            handlers.Add(handler);
-            _logger.LogDebug("Subscriber added for event type: {EventType}", typeof(T).Name);
-        }
+        AddHandler(typeof(T), handler);
     }
 
     /// <summary>
@@ -210,10 +237,41 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
     {
         ArgumentNullException.ThrowIfNull(handler);
 
+        RemoveHandler(typeof(T), handler);
+    }
+
+    /// <summary>
+    /// Unregisters a cancellation-aware subscriber from an event type.
+    /// </summary>
+    /// <typeparam name="T">The type of event to unsubscribe from.</typeparam>
+    /// <param name="handler">The handler previously registered with the cancellation-aware <c>Subscribe</c> overload.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="handler"/> is <see langword="null"/>.</exception>
+    public void Unsubscribe<T>(Func<T, CancellationToken, Task> handler) where T : IPluginEvent
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+
+        RemoveHandler(typeof(T), handler);
+    }
+
+    private void AddHandler(Type eventType, Delegate handler)
+    {
         lock (_subscribersLock)
         {
-            var eventType = typeof(T);
+            if (!_subscribers.TryGetValue(eventType, out var handlers))
+            {
+                handlers = [];
+                _subscribers[eventType] = handlers;
+            }
 
+            handlers.Add(handler);
+            _logger.LogDebug("Subscriber added for event type: {EventType}", eventType.Name);
+        }
+    }
+
+    private void RemoveHandler(Type eventType, Delegate handler)
+    {
+        lock (_subscribersLock)
+        {
             if (_subscribers.TryGetValue(eventType, out var handlers))
             {
                 handlers.Remove(handler);
@@ -223,7 +281,7 @@ public sealed class PluginEventPublisher : IPluginEventPublisher
                     _subscribers.Remove(eventType);
                 }
 
-                _logger.LogDebug("Subscriber removed for event type: {EventType}", typeof(T).Name);
+                _logger.LogDebug("Subscriber removed for event type: {EventType}", eventType.Name);
             }
         }
     }
