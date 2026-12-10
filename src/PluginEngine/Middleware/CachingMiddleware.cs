@@ -10,6 +10,8 @@ namespace PluginEngine.Middleware;
 /// Middleware for caching plugin operation results.
 /// Caches successful operations to reduce repeated processing.
 /// Automatically invalidates cache entries based on time or explicit invalidation.
+/// A hit restores the metadata written by the original successful call (excluding <c>cached</c> and
+/// <c>rate_limit_remaining</c>) and sets <see cref="PluginOperationContext.IsSuccessful"/>; exceptions are never cached.
 /// </summary>
 public sealed class CachingMiddleware : IPluginMiddleware
 {
@@ -17,6 +19,10 @@ public sealed class CachingMiddleware : IPluginMiddleware
     private readonly TimeSpan _cacheDuration;
     private readonly HashSet<string> _cachableOperations;
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<string, byte>> _keysByPlugin = new();
+
+    // Metadata written by other middleware on every call (rate limiting, cache hit flag). They are
+    // excluded from the key so they cannot make identical operations miss, and from the stored snapshot.
+    private static readonly HashSet<string> ReservedMetadataKeys = new(StringComparer.Ordinal) { "cached", "rate_limit_remaining" };
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CachingMiddleware"/> class.
@@ -49,8 +55,13 @@ public sealed class CachingMiddleware : IPluginMiddleware
         var cacheKey = GenerateCacheKey(context);
 
         // Check cache first
-        if (_cache.TryGetValue(cacheKey, out var cachedResult))
+        if (_cache.TryGetValue(cacheKey, out CacheEntry? cachedEntry) && cachedEntry is not null)
         {
+            foreach (var (key, value) in cachedEntry.Metadata)
+            {
+                context.Metadata[key] = value;
+            }
+
             context.Metadata["cached"] = true;
             context.IsSuccessful = true;
             return;
@@ -80,11 +91,18 @@ public sealed class CachingMiddleware : IPluginMiddleware
                     }
                 }, _keysByPlugin.GetOrAdd(pluginId, static _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal)));
 
+                // Snapshot the metadata the operation produced so a hit can restore it. Values are
+                // copied by reference, so mutable values are shared between the original and cached calls.
+                var resultMetadata = context.Metadata
+                    .Where(pair => !ReservedMetadataKeys.Contains(pair.Key))
+                    .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+
                 _cache.Set(cacheKey, new CacheEntry
                 {
                     OperationType = context.OperationType,
                     PluginId = pluginId,
-                    CachedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                    CachedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Metadata = resultMetadata
                 }, cacheOptions);
 
                 _keysByPlugin.GetOrAdd(pluginId, static _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal))[cacheKey] = 0;
@@ -103,13 +121,38 @@ public sealed class CachingMiddleware : IPluginMiddleware
         }
     }
 
+    // Each name and value is length-prefixed, so distinct metadata can never encode to the same key.
     private static string GenerateCacheKey(PluginOperationContext context)
     {
-        var operationSuffix = context.Metadata.Count > 0
-            ? string.Join("_", context.Metadata.Keys.OrderBy(k => k))
-            : string.Empty;
+        var builder = new StringBuilder();
+        builder.Append("plugin_op_").Append(context.Plugin.Id).Append('_').Append(context.OperationType);
 
-        return $"plugin_op_{context.Plugin.Id}_{context.OperationType}_{operationSuffix}";
+        foreach (var key in context.Metadata.Keys
+                     .Where(k => !ReservedMetadataKeys.Contains(k))
+                     .OrderBy(k => k, StringComparer.Ordinal))
+        {
+            var value = context.Metadata[key];
+            var typeName = value?.GetType().FullName;
+            var text = value is null ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
+
+            builder.Append('|');
+            AppendSegment(builder, key);
+            AppendSegment(builder, typeName);
+            AppendSegment(builder, text);
+        }
+
+        return builder.ToString();
+    }
+
+    private static void AppendSegment(StringBuilder builder, string? segment)
+    {
+        if (segment is null)
+        {
+            builder.Append("-1:");
+            return;
+        }
+
+        builder.Append(segment.Length).Append(':').Append(segment);
     }
 
     /// <summary>
@@ -144,6 +187,7 @@ public sealed class CachingMiddleware : IPluginMiddleware
         public required string OperationType { get; set; }
         public required Guid PluginId { get; set; }
         public required long CachedAtMs { get; set; }
+        public required IReadOnlyDictionary<string, object> Metadata { get; set; }
     }
 }
 

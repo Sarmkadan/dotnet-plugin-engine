@@ -45,7 +45,6 @@
   -->
   <ItemGroup>
     <Compile Remove="AssemblyLoadContextInfoExtensionsTests.cs" />
-    <Compile Remove="CachingMiddlewareTests.cs" />
     <Compile Remove="CachingMiddlewareValidationTests.cs" />
     <Compile Remove="CsvPluginFormatterTests.cs" />
     <Compile Remove="DependencyGraphAnalyzerExtensionsTests.cs" />
