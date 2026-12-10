@@ -3,9 +3,11 @@ namespace dotnet_plugin_engine.Tests;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
 using System.Threading.Tasks;
-using Microsoft.Extensions.Logging;
-using Moq;
+using Microsoft.Extensions.Logging.Abstractions;
 using PluginEngine.Utils.Helpers;
 using Xunit;
 
@@ -14,98 +16,123 @@ using Xunit;
 /// </summary>
 public class PluginDiscoveryServiceTests
 {
-    [Fact]
-    /// <summary>
-    /// Tests that DiscoverPluginsAsync returns an empty list when the directory does not exist.
-    /// </summary>
-    public async Task DiscoverPluginsAsync_ReturnsEmptyList_WhenDirectoryDoesNotExist()
-    {
-        // Arrange
-        var fileSystemHelperMock = new Mock<IFileSystemHelper>();
-        var versionHelperMock = new Mock<IVersionHelper>();
-        var loggerMock = new Mock<ILogger<PluginDiscoveryService>>();
-
-        var service = new PluginDiscoveryService(fileSystemHelperMock.Object, versionHelperMock.Object, loggerMock.Object);
-
-        // Act
-        var result = await service.DiscoverPluginsAsync("non-existent-directory");
-
-        // Assert
-        Assert.Empty(result);
-    }
+    private static PluginDiscoveryService CreateService() =>
+        new(
+            new FileSystemHelper(NullLogger<FileSystemHelper>.Instance),
+            new VersionHelper(NullLogger<VersionHelper>.Instance),
+            NullLogger<PluginDiscoveryService>.Instance);
 
     [Fact]
-    /// <summary>
-    /// Tests that DiscoverPluginsAsync returns plugins when the directory exists.
-    /// </summary>
-    public async Task DiscoverPluginsAsync_ReturnsPlugins_WhenDirectoryExists()
+    public async Task InspectPluginAsync_PopulatesVersion_WhenInspectingTestAssembly()
     {
         // Arrange
-        var fileSystemHelperMock = new Mock<IFileSystemHelper>();
-        var versionHelperMock = new Mock<IVersionHelper>();
-        var loggerMock = new Mock<ILogger<PluginDiscoveryService>>();
-
-        fileSystemHelperMock.Setup(fsh => fsh.DiscoverPlugins("directory")).Returns(new[] { "plugin1.dll", "plugin2.dll" });
-
-        var service = new PluginDiscoveryService(fileSystemHelperMock.Object, versionHelperMock.Object, loggerMock.Object);
+        var service = CreateService();
+        var assemblyPath = typeof(PluginDiscoveryServiceTests).Assembly.Location;
 
         // Act
-        var result = await service.DiscoverPluginsAsync("directory");
-
-        // Assert
-        Assert.Equal(2, result.Count);
-    }
-
-    [Fact]
-    /// <summary>
-    /// Tests that InspectPluginAsync returns null when the file path is invalid.
-    /// </summary>
-    public async Task InspectPluginAsync_ReturnsNull_WhenFilePathIsInvalid()
-    {
-        // Arrange
-        var fileSystemHelperMock = new Mock<IFileSystemHelper>();
-        var versionHelperMock = new Mock<IVersionHelper>();
-        var loggerMock = new Mock<ILogger<PluginDiscoveryService>>();
-
-        var service = new PluginDiscoveryService(fileSystemHelperMock.Object, versionHelperMock.Object, loggerMock.Object);
-
-        // Act
-        var result = await service.InspectPluginAsync("invalid-file-path");
-
-        // Assert
-        Assert.Null(result);
-    }
-
-    [Fact]
-    /// <summary>
-    /// Tests that InspectPluginAsync returns plugin info when the file path is valid.
-    /// </summary>
-    public async Task InspectPluginAsync_ReturnsPluginInfo_WhenFilePathIsValid()
-    {
-        // Arrange
-        var fileSystemHelperMock = new Mock<IFileSystemHelper>();
-        var versionHelperMock = new Mock<IVersionHelper>();
-        var loggerMock = new Mock<ILogger<PluginDiscoveryService>>();
-
-        fileSystemHelperMock.Setup(fsh => fsh.GetFileInfo("valid-file-path")).Returns(new FileInfo("valid-file-path"));
-
-        var service = new PluginDiscoveryService(fileSystemHelperMock.Object, versionHelperMock.Object, loggerMock.Object);
-
-        // Act
-        var result = await service.InspectPluginAsync("valid-file-path");
+        var result = await service.InspectPluginAsync(assemblyPath);
 
         // Assert
         Assert.NotNull(result);
+        Assert.True(result.IsValid);
+        Assert.Equal(typeof(PluginDiscoveryServiceTests).Assembly.GetName().Version?.ToString(), result.Version);
     }
 
     [Fact]
-    /// <summary>
-    /// Tests that FilterPlugins returns an empty list when the candidates list is empty.
-    /// </summary>
+    public async Task InspectPluginAsync_ReadsStringAttributes_WhenInspectingTestAssembly()
+    {
+        // Arrange
+        var assembly = typeof(PluginDiscoveryServiceTests).Assembly;
+        var service = CreateService();
+
+        // Act
+        var result = await service.InspectPluginAsync(assembly.Location);
+
+        // Assert
+        Assert.NotNull(result);
+        Assert.Equal(assembly.GetCustomAttribute<AssemblyProductAttribute>()?.Product, result.ProductName);
+        Assert.Equal(assembly.GetCustomAttribute<AssemblyCompanyAttribute>()?.Company, result.Company);
+        Assert.Equal(assembly.GetCustomAttribute<AssemblyDescriptionAttribute>()?.Description, result.Description);
+    }
+
+    [Fact]
+    public async Task InspectPluginAsync_DoesNotLoadCopiedAssemblyIntoDefaultContext()
+    {
+        // Arrange
+        var service = CreateService();
+        var tempDirectory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var copiedPath = Path.Combine(tempDirectory, Path.GetFileName(typeof(PluginDiscoveryServiceTests).Assembly.Location));
+        Directory.CreateDirectory(tempDirectory);
+        File.Copy(typeof(PluginDiscoveryServiceTests).Assembly.Location, copiedPath);
+
+        try
+        {
+            var before = AssemblyLoadContext.Default.Assemblies.ToHashSet();
+
+            // Act
+            var result = await service.InspectPluginAsync(copiedPath);
+
+            // Assert
+            Assert.NotNull(result);
+            Assert.True(result.IsValid);
+            Assert.NotNull(result.Version);
+            var added = AssemblyLoadContext.Default.Assemblies.Where(a => !before.Contains(a)).ToList();
+            Assert.Empty(added);
+        }
+        finally
+        {
+            Directory.Delete(tempDirectory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task InspectPluginAsync_ReturnsInvalidCandidate_WhenFileIsNotAssembly()
+    {
+        // Arrange
+        var service = CreateService();
+        var tempDirectory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var filePath = Path.Combine(tempDirectory, "not-an-assembly.dll");
+        Directory.CreateDirectory(tempDirectory);
+        File.WriteAllBytes(filePath, new byte[] { 0x4D, 0x5A, 0x00, 0x01, 0x02, 0x03 });
+
+        try
+        {
+            // Act
+            var result = await service.InspectPluginAsync(filePath);
+
+            // Assert
+            Assert.NotNull(result);
+            Assert.False(result.IsValid);
+            Assert.Null(result.Version);
+        }
+        finally
+        {
+            Directory.Delete(tempDirectory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task FilterPlugins_KeepsCandidate_WhenVersionMeetsMinimumVersion()
+    {
+        // Arrange
+        var service = CreateService();
+        var candidate = await service.InspectPluginAsync(typeof(PluginDiscoveryServiceTests).Assembly.Location);
+        Assert.NotNull(candidate);
+
+        var filter = new PluginDiscoveryFilter { MinimumVersionInfo = candidate.Version };
+
+        // Act
+        var result = service.FilterPlugins(new List<PluginCandidateInfo> { candidate }, filter);
+
+        // Assert
+        Assert.Single(result);
+    }
+
+    [Fact]
     public void FilterPlugins_ReturnsEmptyList_WhenCandidatesListIsEmpty()
     {
         // Arrange
-        var service = new PluginDiscoveryService(new FileSystemHelper(), new VersionHelper(), new Logger<PluginDiscoveryService>());
+        var service = CreateService();
 
         // Act
         var result = service.FilterPlugins(new List<PluginCandidateInfo>());
@@ -115,19 +142,16 @@ public class PluginDiscoveryServiceTests
     }
 
     [Fact]
-    /// <summary>
-    /// Tests that FilterPlugins returns filtered plugins when the candidates list is not empty.
-    /// </summary>
     public void FilterPlugins_ReturnsFilteredPlugins_WhenCandidatesListIsNotEmpty()
     {
         // Arrange
-        var service = new PluginDiscoveryService(new FileSystemHelper(), new VersionHelper(), new Logger<PluginDiscoveryService>());
+        var service = CreateService();
 
         var candidates = new List<PluginCandidateInfo>
         {
-            new PluginCandidateInfo { IsValid = true },
-            new PluginCandidateInfo { IsValid = false },
-            new PluginCandidateInfo { IsValid = true }
+            CreateCandidate(isValid: true),
+            CreateCandidate(isValid: false),
+            CreateCandidate(isValid: true)
         };
 
         // Act
@@ -138,35 +162,35 @@ public class PluginDiscoveryServiceTests
     }
 
     [Fact]
-    public void GetStatistics_ReturnsEmptyStatistics_WhenCandidatesListIsEmpty()
-    {
-        // Arrange
-        var service = new PluginDiscoveryService(new FileSystemHelper(), new VersionHelper(), new Logger<PluginDiscoveryService>());
-
-        // Act
-        var result = service.GetStatistics(new List<PluginCandidateInfo>());
-
-        // Assert
-        Assert.Empty(result);
-    }
-
-    [Fact]
     public void GetStatistics_ReturnsStatistics_WhenCandidatesListIsNotEmpty()
     {
         // Arrange
-        var service = new PluginDiscoveryService(new FileSystemHelper(), new VersionHelper(), new Logger<PluginDiscoveryService>());
+        var service = CreateService();
 
         var candidates = new List<PluginCandidateInfo>
         {
-            new PluginCandidateInfo { IsValid = true },
-            new PluginCandidateInfo { IsValid = false },
-            new PluginCandidateInfo { IsValid = true }
+            CreateCandidate(isValid: true),
+            CreateCandidate(isValid: false),
+            CreateCandidate(isValid: true)
         };
 
         // Act
         var result = service.GetStatistics(candidates);
 
         // Assert
-        Assert.NotEmpty(result);
+        Assert.Equal(3, result.TotalCandidates);
+        Assert.Equal(2, result.ValidPlugins);
+        Assert.Equal(1, result.InvalidPlugins);
     }
+
+    private static PluginCandidateInfo CreateCandidate(bool isValid) => new()
+    {
+        FilePath = "plugin.dll",
+        FileName = "plugin.dll",
+        AssemblyName = "plugin",
+        FileSize = 1,
+        ModifiedAtUtc = DateTime.UtcNow,
+        IsValid = isValid,
+        DiscoveredAtUtc = DateTime.UtcNow
+    };
 }

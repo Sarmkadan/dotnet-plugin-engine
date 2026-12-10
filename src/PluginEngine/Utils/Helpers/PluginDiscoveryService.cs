@@ -6,6 +6,9 @@
 
 namespace PluginEngine.Utils.Helpers;
 
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+
 /// <summary>
 /// Service for discovering plugins on the file system.
 /// Scans directories for valid plugin assemblies and extracts metadata.
@@ -107,17 +110,6 @@ public sealed class PluginDiscoveryService
             var assemblyName = Path.GetFileNameWithoutExtension(filePath);
             var (size, modified) = fileInfo.Value;
 
-            // Attempt to load assembly metadata
-            Assembly? assembly = null;
-            try
-            {
-                assembly = Assembly.LoadFrom(filePath);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Could not load assembly for inspection: {FilePath}", filePath);
-            }
-
             var candidate = new PluginCandidateInfo
             {
                 FilePath = filePath,
@@ -125,14 +117,11 @@ public sealed class PluginDiscoveryService
                 AssemblyName = assemblyName,
                 FileSize = size,
                 ModifiedAtUtc = modified,
-                IsValid = assembly is not null,
+                IsValid = false,
                 DiscoveredAtUtc = DateTime.UtcNow
             };
 
-            if (assembly is not null)
-            {
-                ExtractAssemblyMetadata(assembly, candidate);
-            }
+            candidate.IsValid = TryExtractAssemblyMetadata(filePath, candidate);
 
             return candidate;
         }
@@ -169,48 +158,139 @@ public sealed class PluginDiscoveryService
             .ToList();
     }
 
-    private void ExtractAssemblyMetadata(Assembly assembly, PluginCandidateInfo candidate)
+    /// <summary>
+    /// Reads assembly metadata from the file's PE headers without loading the assembly,
+    /// so no module initializers run and the file is not locked.
+    /// </summary>
+    private bool TryExtractAssemblyMetadata(string filePath, PluginCandidateInfo candidate)
     {
         try
         {
-            // Extract version
-            var versionAttr = assembly.GetCustomAttribute<AssemblyVersionAttribute>();
-            if (versionAttr is not null)
+            using var peReader = new PEReader(File.OpenRead(filePath));
+            if (!peReader.HasMetadata)
             {
-                candidate.Version = versionAttr.Version;
+                _logger.LogWarning("File has no .NET metadata and is not an assembly: {FilePath}", filePath);
+                return false;
             }
 
-            // Extract product name
-            var productAttr = assembly.GetCustomAttribute<AssemblyProductAttribute>();
-            if (productAttr is not null)
+            var reader = peReader.GetMetadataReader();
+            if (!reader.IsAssembly)
             {
-                candidate.ProductName = productAttr.Product;
+                _logger.LogWarning("File is a .NET module but not an assembly: {FilePath}", filePath);
+                return false;
             }
 
-            // Extract company
-            var companyAttr = assembly.GetCustomAttribute<AssemblyCompanyAttribute>();
-            if (companyAttr is not null)
+            ExtractAssemblyMetadata(reader, candidate);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not read assembly metadata for inspection: {FilePath}", filePath);
+            return false;
+        }
+    }
+
+    private void ExtractAssemblyMetadata(MetadataReader reader, PluginCandidateInfo candidate)
+    {
+        try
+        {
+            var definition = reader.GetAssemblyDefinition();
+            string? informationalVersion = null;
+
+            foreach (var handle in definition.GetCustomAttributes())
             {
-                candidate.Company = companyAttr.Company;
+                var attribute = reader.GetCustomAttribute(handle);
+                var attributeType = GetAttributeType(reader, attribute);
+                if (attributeType is null)
+                {
+                    continue;
+                }
+
+                var (attributeNamespace, attributeName) = attributeType.Value;
+                candidate.CustomAttributes.Add(attributeName);
+
+                if (attributeNamespace != "System.Reflection" || !IsStringAssemblyAttribute(attributeName))
+                {
+                    continue;
+                }
+
+                var value = ReadFirstStringArgument(reader, attribute);
+                switch (attributeName)
+                {
+                    case "AssemblyProductAttribute":
+                        candidate.ProductName = value;
+                        break;
+                    case "AssemblyCompanyAttribute":
+                        candidate.Company = value;
+                        break;
+                    case "AssemblyDescriptionAttribute":
+                        candidate.Description = value;
+                        break;
+                    case "AssemblyInformationalVersionAttribute":
+                        informationalVersion = value;
+                        break;
+                }
             }
 
-            // Extract description
-            var descAttr = assembly.GetCustomAttribute<AssemblyDescriptionAttribute>();
-            if (descAttr is not null)
-            {
-                candidate.Description = descAttr.Description;
-            }
-
-            // Extract custom attributes
-            candidate.CustomAttributes.AddRange(
-                assembly.GetCustomAttributes()
-                    .Select(a => a.GetType().Name)
-            );
+            // The assembly definition version is always present in metadata; the informational
+            // version is used only when the definition version is unset (0.0.0.0).
+            var assemblyVersion = definition.Version;
+            candidate.Version = assemblyVersion != new Version(0, 0, 0, 0)
+                ? assemblyVersion.ToString()
+                : informationalVersion;
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Error extracting assembly metadata");
         }
+    }
+
+    private static bool IsStringAssemblyAttribute(string attributeName) =>
+        attributeName is "AssemblyProductAttribute"
+            or "AssemblyCompanyAttribute"
+            or "AssemblyDescriptionAttribute"
+            or "AssemblyInformationalVersionAttribute";
+
+    /// <summary>
+    /// Resolves the namespace and simple name of the attribute type from its constructor's parent type.
+    /// </summary>
+    private static (string Namespace, string Name)? GetAttributeType(MetadataReader reader, CustomAttribute attribute)
+    {
+        switch (attribute.Constructor.Kind)
+        {
+            case HandleKind.MemberReference:
+                var parent = reader.GetMemberReference((MemberReferenceHandle)attribute.Constructor).Parent;
+                if (parent.Kind != HandleKind.TypeReference)
+                {
+                    return null;
+                }
+
+                var typeReference = reader.GetTypeReference((TypeReferenceHandle)parent);
+                return (reader.GetString(typeReference.Namespace), reader.GetString(typeReference.Name));
+
+            case HandleKind.MethodDefinition:
+                var declaringType = reader.GetTypeDefinition(
+                    reader.GetMethodDefinition((MethodDefinitionHandle)attribute.Constructor).GetDeclaringType());
+                return (reader.GetString(declaringType.Namespace), reader.GetString(declaringType.Name));
+
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// Reads the first fixed argument of an attribute when it is a string, following the ECMA-335 custom attribute blob format.
+    /// </summary>
+    private static string? ReadFirstStringArgument(MetadataReader reader, CustomAttribute attribute)
+    {
+        var blob = reader.GetBlobReader(attribute.Value);
+        const ushort Prolog = 0x0001;
+        if (blob.Length < sizeof(ushort) || blob.ReadUInt16() != Prolog)
+        {
+            return null;
+        }
+
+        return blob.ReadSerializedString();
     }
 
     /// <summary>

@@ -60,7 +60,6 @@
     <Compile Remove="PluginDependencyExtensionsTests.cs" />
     <Compile Remove="PluginDependencyResolverJsonExtensionsTests.cs" />
     <Compile Remove="PluginDiscoveryServiceJsonExtensionsTests.cs" />
-    <Compile Remove="PluginDiscoveryServiceTests.cs" />
     <Compile Remove="PluginEventPublisherExtensionsTests.cs" />
     <Compile Remove="PluginExceptionTests.cs" />
     <Compile Remove="PluginExtensionsTests.cs" />
