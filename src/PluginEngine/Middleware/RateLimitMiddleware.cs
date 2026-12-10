@@ -46,14 +46,14 @@ public sealed class RateLimitMiddleware : IPluginMiddleware
 
         var bucket = GetOrCreateBucket(context.Plugin.Id);
 
-        if (!bucket.TryAcquireToken())
+        if (!bucket.TryAcquireToken(out var remainingTokens))
         {
             throw new InvalidOperationException(
                 $"Rate limit exceeded for plugin {context.Plugin.Name}. " +
                 $"Max {_maxTokensPerSecond} operations per {_windowSizeSeconds} second(s).");
         }
 
-        context.Metadata["rate_limit_remaining"] = bucket.RemainingTokens;
+        context.Metadata["rate_limit_remaining"] = remainingTokens;
 
         await next(context);
     }
@@ -64,7 +64,6 @@ public sealed class RateLimitMiddleware : IPluginMiddleware
         {
             if (_buckets.TryGetValue(pluginId, out var bucket))
             {
-                bucket.Refill();
                 return bucket;
             }
 
@@ -80,13 +79,11 @@ public sealed class RateLimitMiddleware : IPluginMiddleware
     /// </summary>
     private class TokenBucket
     {
+        private readonly object _sync = new();
         private readonly int _capacity;
-        private readonly int _refillRatePerSecond;
-        private int _tokens;
-        private long _lastRefillMs;
-        private const int MillisecondsPerSecond = 1000;
-
-        public int RemainingTokens => _tokens;
+        private readonly double _refillRatePerSecond;
+        private double _tokens;
+        private long _lastRefillTimestamp;
 
         /// <summary>Initializes a new bucket that starts full.</summary>
         /// <param name="capacity">The maximum number of tokens the bucket can hold; also the number of tokens added per refill interval.</param>
@@ -94,43 +91,46 @@ public sealed class RateLimitMiddleware : IPluginMiddleware
         public TokenBucket(int capacity, int refillIntervalSeconds)
         {
             _capacity = capacity;
-            _refillRatePerSecond = capacity / refillIntervalSeconds;
+            _refillRatePerSecond = (double)capacity / refillIntervalSeconds;
             _tokens = capacity;
-            _lastRefillMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            _lastRefillTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
         /// <summary>
-        /// Adds tokens based on the time elapsed since the last refill, capped at the bucket capacity.
-        /// The refill timestamp is only advanced when at least one whole token has been added.
+        /// Refills the bucket and attempts to consume a single token. The whole operation runs under the bucket lock.
         /// </summary>
-        public void Refill()
+        /// <param name="remainingTokens">The number of whole tokens left after this call, whether or not one was consumed.</param>
+        /// <returns><c>true</c> if a token was consumed; <c>false</c> if the bucket holds less than one token.</returns>
+        public bool TryAcquireToken(out int remainingTokens)
         {
-            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var elapsedSeconds = (nowMs - _lastRefillMs) / (double)MillisecondsPerSecond;
-            var tokensToAdd = (int)(elapsedSeconds * _refillRatePerSecond);
-
-            if (tokensToAdd > 0)
+            lock (_sync)
             {
-                _tokens = Math.Min(_capacity, _tokens + tokensToAdd);
-                _lastRefillMs = nowMs;
+                Refill();
+
+                var acquired = _tokens >= 1.0;
+                if (acquired)
+                {
+                    _tokens -= 1.0;
+                }
+
+                remainingTokens = (int)Math.Floor(_tokens);
+                return acquired;
             }
         }
 
-        /// <summary>
-        /// Refills the bucket and attempts to consume a single token.
-        /// </summary>
-        /// <returns><c>true</c> if a token was consumed; <c>false</c> if the bucket is empty.</returns>
-        public bool TryAcquireToken()
+        // Fractional tokens are kept as a double and the timestamp always advances, so progress
+        // toward the next token is never discarded. Callers must hold _sync.
+        private void Refill()
         {
-            Refill();
-
-            if (_tokens > 0)
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (now == _lastRefillTimestamp)
             {
-                _tokens--;
-                return true;
+                return;
             }
 
-            return false;
+            var elapsedSeconds = (now - _lastRefillTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+            _lastRefillTimestamp = now;
+            _tokens = Math.Min(_capacity, _tokens + elapsedSeconds * _refillRatePerSecond);
         }
     }
 }
@@ -152,10 +152,9 @@ public static class RateLimitMiddlewareExtensions
         int maxTokensPerSecond = RateLimitMiddleware.DefaultMaxTokensPerSecond,
         int windowSizeSeconds = RateLimitMiddleware.DefaultWindowSizeSeconds)
     {
-        return pipeline.Use(next => async context =>
-        {
-            var middleware = new RateLimitMiddleware(maxTokensPerSecond, windowSizeSeconds);
-            await middleware.InvokeAsync(context, next);
-        });
+        // One shared instance so every invocation draws from the same per-plugin buckets.
+        var middleware = new RateLimitMiddleware(maxTokensPerSecond, windowSizeSeconds);
+
+        return pipeline.Use(next => context => middleware.InvokeAsync(context, next));
     }
 }
