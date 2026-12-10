@@ -26,9 +26,10 @@ public sealed class HotReloadService : IHotReloadService
     private const int RecentEventsInStatistics = 10;
 
     private readonly IPluginLoaderService _pluginLoaderService;
-    private readonly Dictionary<Guid, Func<Plugin, Task>> _hotReloadCallbacks = new();
+    private readonly ConcurrentDictionary<Guid, Func<Plugin, Task>> _hotReloadCallbacks = new();
     private readonly ConcurrentDictionary<Guid, HotReloadStatus> _hotReloadStatusMap = new();
     private readonly List<HotReloadEvent> _recentEvents = new();
+    private readonly object _recentEventsLock = new();
     private CancellationTokenSource? _monitoringTokenSource;
     private FileSystemWatcher? _fileSystemWatcher;
     private Task? _monitoringTask;
@@ -45,12 +46,13 @@ public sealed class HotReloadService : IHotReloadService
     /// </summary>
     public async Task StartHotReloadMonitoringAsync(CancellationToken cancellationToken = default)
     {
-        if (_monitoringTokenSource is not null)
+        var newTokenSource = new CancellationTokenSource();
+        if (Interlocked.CompareExchange(ref _monitoringTokenSource, newTokenSource, null) != null)
         {
+            newTokenSource.Dispose();
             return;
         }
 
-        _monitoringTokenSource = new CancellationTokenSource();
         _monitoringDirectory = AppContext.BaseDirectory;
         _fileSystemWatcher = new FileSystemWatcher(_monitoringDirectory, "*.dll");
 
@@ -161,18 +163,24 @@ public sealed class HotReloadService : IHotReloadService
     /// </summary>
     public async Task<HotReloadStatistics> GetStatisticsAsync()
     {
+        List<HotReloadEvent> snapshot;
+        lock (_recentEventsLock)
+        {
+            snapshot = new List<HotReloadEvent>(_recentEvents);
+        }
+
         var stats = new HotReloadStatistics
         {
-            TotalReloads = _recentEvents.Count,
-            SuccessfulReloads = _recentEvents.Count(e => e.Success),
-            FailedReloads = _recentEvents.Count(e => !e.Success),
-            LastReloadTime = _recentEvents.LastOrDefault()?.Timestamp,
-            RecentEvents = new List<HotReloadEvent>(_recentEvents.TakeLast(RecentEventsInStatistics))
+            TotalReloads = snapshot.Count,
+            SuccessfulReloads = snapshot.Count(e => e.Success),
+            FailedReloads = snapshot.Count(e => !e.Success),
+            LastReloadTime = snapshot.LastOrDefault()?.Timestamp,
+            RecentEvents = new List<HotReloadEvent>(snapshot.TakeLast(RecentEventsInStatistics))
         };
 
-        if (_recentEvents.Count > 0)
+        if (snapshot.Count > 0)
         {
-            stats.AverageReloadTime = TimeSpan.FromMilliseconds(_recentEvents.Average(e => e.Duration.TotalMilliseconds));
+            stats.AverageReloadTime = TimeSpan.FromMilliseconds(snapshot.Average(e => e.Duration.TotalMilliseconds));
         }
 
         return await Task.FromResult(stats);
@@ -197,7 +205,7 @@ public sealed class HotReloadService : IHotReloadService
     /// <param name="pluginId">The identifier of the plugin whose callback should be removed.</param>
     public void UnregisterHotReloadCallback(Guid pluginId)
     {
-        _hotReloadCallbacks.Remove(pluginId);
+        _hotReloadCallbacks.TryRemove(pluginId, out _);
     }
 
     /// <summary>
@@ -219,11 +227,13 @@ public sealed class HotReloadService : IHotReloadService
 
         foreach (var key in _hotReloadCallbacks.Keys.ToList())
         {
-            var callback = _hotReloadCallbacks[key];
-            var assembly = callback.Method.DeclaringType?.Assembly;
-            if (assembly != null && System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(assembly) == context)
+            if (_hotReloadCallbacks.TryGetValue(key, out var callback))
             {
-                _hotReloadCallbacks.Remove(key);
+                var assembly = callback.Method.DeclaringType?.Assembly;
+                if (assembly != null && System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(assembly) == context)
+                {
+                    _hotReloadCallbacks.TryRemove(key, out _);
+                }
             }
         }
     }
@@ -235,16 +245,19 @@ public sealed class HotReloadService : IHotReloadService
 
     private void RecordHotReloadEvent(HotReloadEvent @event)
     {
-        _recentEvents.Add(@event);
-        if (_recentEvents.Count > MaxRecentEvents)
+        lock (_recentEventsLock)
         {
-            _recentEvents.RemoveAt(0);
+            _recentEvents.Add(@event);
+            if (_recentEvents.Count > MaxRecentEvents)
+            {
+                _recentEvents.RemoveAt(0);
+            }
         }
     }
 
     private void UpdateHotReloadStatus(Guid pluginId, bool success, string? errorMessage)
     {
-        var status = _hotReloadStatusMap.AddOrUpdate(pluginId,
+        _hotReloadStatusMap.AddOrUpdate(pluginId,
             new HotReloadStatus
             {
                 PluginId = pluginId,
@@ -255,14 +268,14 @@ public sealed class HotReloadService : IHotReloadService
             },
             (id, existing) =>
             {
-                existing.LastReloadTime = DateTime.UtcNow;
-                existing.ReloadCount++;
-                if (!success)
+                return new HotReloadStatus
                 {
-                    existing.LastError = errorMessage;
-                }
-
-                return existing;
+                    PluginId = existing.PluginId,
+                    SupportsHotReload = existing.SupportsHotReload,
+                    LastReloadTime = DateTime.UtcNow,
+                    ReloadCount = existing.ReloadCount + 1,
+                    LastError = success ? null : errorMessage
+                };
             });
     }
 }
