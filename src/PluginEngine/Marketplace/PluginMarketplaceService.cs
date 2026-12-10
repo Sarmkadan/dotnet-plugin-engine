@@ -90,8 +90,8 @@ public sealed class PluginMarketplaceService : IPluginMarketplaceService
         ILogger<PluginMarketplaceService> logger)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
-        _cache    = cache    ?? throw new ArgumentNullException(nameof(cache));
-        _logger   = logger   ?? throw new ArgumentNullException(nameof(logger));
+        _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
     /// <inheritdoc />
@@ -152,12 +152,12 @@ public sealed class PluginMarketplaceService : IPluginMarketplaceService
 
         try
         {
-            var info     = await _registry.GetPluginAsync(pluginId);
+            var info = await _registry.GetPluginAsync(pluginId);
             var versions = await _registry.GetVersionsAsync(pluginId);
 
             var matrix = new VersionCompatibilityMatrix
             {
-                PluginId   = pluginId,
+                PluginId = pluginId,
                 PluginName = info?.Name ?? pluginId.ToString()
             };
 
@@ -233,11 +233,11 @@ public sealed class PluginMarketplaceService : IPluginMarketplaceService
 
     private static MarketplaceEntry ToMarketplaceEntry(PluginInfo info) => new()
     {
-        Id            = info.Id,
-        Name          = info.Name,
+        Id = info.Id,
+        Name = info.Name,
         LatestVersion = info.Version,
-        Author        = info.Author      ?? string.Empty,
-        Description   = info.Description ?? string.Empty
+        Author = info.Author ?? string.Empty,
+        Description = info.Description ?? string.Empty
     };
 
     /// <summary>

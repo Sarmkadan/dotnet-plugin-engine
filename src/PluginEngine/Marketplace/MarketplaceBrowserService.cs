@@ -136,8 +136,8 @@ public sealed class MarketplaceBrowserService : IMarketplaceBrowserService
         ArgumentNullException.ThrowIfNull(logger);
 
         _marketplace = marketplace;
-        _cache       = cache;
-        _logger      = logger;
+        _cache = cache;
+        _logger = logger;
     }
 
     /// <inheritdoc />
@@ -178,7 +178,7 @@ public sealed class MarketplaceBrowserService : IMarketplaceBrowserService
             var searchResult = await _marketplace.SearchAsync(new MarketplaceSearchFilter
             {
                 SortOrder = MarketplaceSortOrder.Downloads,
-                PageSize  = limit
+                PageSize = limit
             }, cancellationToken);
 
             if (!searchResult.Success)
@@ -216,8 +216,8 @@ public sealed class MarketplaceBrowserService : IMarketplaceBrowserService
             var searchResult = await _marketplace.SearchAsync(new MarketplaceSearchFilter
             {
                 OnlyVerified = true,
-                SortOrder    = MarketplaceSortOrder.Rating,
-                PageSize     = 6
+                SortOrder = MarketplaceSortOrder.Rating,
+                PageSize = 6
             }, cancellationToken);
 
             if (!searchResult.Success)
@@ -257,7 +257,7 @@ public sealed class MarketplaceBrowserService : IMarketplaceBrowserService
             var effectiveFilter = filter ?? new MarketplaceSearchFilter();
             if (!effectiveFilter.Tags.Contains(categoryId, StringComparer.OrdinalIgnoreCase))
             {
-                effectiveFilter.Tags = [categoryId, ..effectiveFilter.Tags];
+                effectiveFilter.Tags = [categoryId, .. effectiveFilter.Tags];
             }
 
             var result = await _marketplace.SearchAsync(effectiveFilter, cancellationToken);
@@ -286,20 +286,20 @@ public sealed class MarketplaceBrowserService : IMarketplaceBrowserService
         try
         {
             var categoriesTask = GetCategoriesAsync(cancellationToken);
-            var trendingTask   = GetTrendingAsync(5, cancellationToken);
-            var featuredTask   = GetFeaturedAsync(cancellationToken);
+            var trendingTask = GetTrendingAsync(5, cancellationToken);
+            var featuredTask = GetFeaturedAsync(cancellationToken);
 
             await Task.WhenAll(categoriesTask, trendingTask, featuredTask);
 
             var categories = await categoriesTask;
-            var trending   = await trendingTask;
-            var featured   = await featuredTask;
+            var trending = await trendingTask;
+            var featured = await featuredTask;
 
             var page = new MarketplaceHomePage
             {
                 Categories = categories.Data ?? [],
-                Trending   = trending.Data   ?? [],
-                Featured   = featured.Data   ?? [],
+                Trending = trending.Data ?? [],
+                Featured = featured.Data ?? [],
             };
 
             _cache.Set("mp_homepage", page, new MemoryCacheEntryOptions

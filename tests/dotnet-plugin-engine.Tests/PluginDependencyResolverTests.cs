@@ -28,7 +28,7 @@ public sealed class PluginDependencyResolverTests
     [Fact]
     public async Task GetInstallOrderAsync_NoDependencies_ReturnsSinglePlugin()
     {
-        var plugin   = MakePlugin("Standalone");
+        var plugin = MakePlugin("Standalone");
         var resolver = CreateResolver();
 
         var result = await resolver.GetInstallOrderAsync([plugin]);
@@ -41,19 +41,21 @@ public sealed class PluginDependencyResolverTests
     [Fact]
     public async Task GetInstallOrderAsync_LinearChain_DependencyComesFirst()
     {
-        var dep    = MakePlugin("CoreLib");
+        var dep = MakePlugin("CoreLib");
         var plugin = MakePlugin("AppPlugin");
         plugin.AddDependency(new PluginDependency
         {
-            PluginId = plugin.Id, DependencyPluginId = dep.Id, MinimumVersion = "1.0.0"
+            PluginId = plugin.Id,
+            DependencyPluginId = dep.Id,
+            MinimumVersion = "1.0.0"
         });
 
         var resolver = CreateResolver();
-        var result   = await resolver.GetInstallOrderAsync([plugin, dep]);
+        var result = await resolver.GetInstallOrderAsync([plugin, dep]);
 
         result.Success.Should().BeTrue();
         result.Data!.Should().HaveCount(2);
-        result.Data![0].Id.Should().Be(dep.Id,    because: "dep must be installed before plugin");
+        result.Data![0].Id.Should().Be(dep.Id, because: "dep must be installed before plugin");
         result.Data![1].Id.Should().Be(plugin.Id, because: "plugin depends on dep");
     }
 
@@ -67,7 +69,7 @@ public sealed class PluginDependencyResolverTests
         b.AddDependency(new PluginDependency { PluginId = b.Id, DependencyPluginId = a.Id, MinimumVersion = "1.0.0" });
 
         var resolver = CreateResolver();
-        var result   = await resolver.GetInstallOrderAsync([a, b]);
+        var result = await resolver.GetInstallOrderAsync([a, b]);
 
         result.Success.Should().BeFalse();
         result.ErrorCode.Should().Be(1002);
@@ -88,7 +90,7 @@ public sealed class PluginDependencyResolverTests
         a.AddDependency(new PluginDependency { PluginId = a.Id, DependencyPluginId = c.Id, MinimumVersion = "1.0.0" });
 
         var resolver = CreateResolver();
-        var result   = await resolver.GetInstallOrderAsync([a, b, c, d]);
+        var result = await resolver.GetInstallOrderAsync([a, b, c, d]);
 
         result.Success.Should().BeTrue();
         result.Data!.Should().HaveCount(4);
@@ -105,14 +107,14 @@ public sealed class PluginDependencyResolverTests
     public async Task FindConflictsAsync_NoConflicts_ReturnsEmptyList()
     {
         var shared = MakePlugin("SharedLib");
-        var a      = MakePlugin("A");
-        var b      = MakePlugin("B");
+        var a = MakePlugin("A");
+        var b = MakePlugin("B");
 
         a.AddDependency(new PluginDependency { PluginId = a.Id, DependencyPluginId = shared.Id, MinimumVersion = "1.0.0", MaximumVersion = "2.0.0" });
         b.AddDependency(new PluginDependency { PluginId = b.Id, DependencyPluginId = shared.Id, MinimumVersion = "1.5.0", MaximumVersion = "2.0.0" });
 
         var resolver = CreateResolver();
-        var result   = await resolver.FindConflictsAsync([a, b, shared]);
+        var result = await resolver.FindConflictsAsync([a, b, shared]);
 
         result.Success.Should().BeTrue();
         result.Data.Should().BeEmpty();
@@ -122,15 +124,15 @@ public sealed class PluginDependencyResolverTests
     public async Task FindConflictsAsync_IncompatibleConstraints_DetectsConflict()
     {
         var shared = MakePlugin("SharedLib");
-        var a      = MakePlugin("A");
-        var b      = MakePlugin("B");
+        var a = MakePlugin("A");
+        var b = MakePlugin("B");
 
         // A needs >= 2.0.0, B needs <= 1.0.0 — irreconcilable
         a.AddDependency(new PluginDependency { PluginId = a.Id, DependencyPluginId = shared.Id, MinimumVersion = "2.0.0" });
         b.AddDependency(new PluginDependency { PluginId = b.Id, DependencyPluginId = shared.Id, MinimumVersion = "1.0.0", MaximumVersion = "1.0.0" });
 
         var resolver = CreateResolver();
-        var result   = await resolver.FindConflictsAsync([a, b, shared]);
+        var result = await resolver.FindConflictsAsync([a, b, shared]);
 
         result.Success.Should().BeTrue();
         result.Data.Should().HaveCount(1);
@@ -148,7 +150,7 @@ public sealed class PluginDependencyResolverTests
             .ReturnsAsync((Plugin?)null);
 
         var resolver = CreateResolver();
-        var result   = await resolver.BuildResolutionPlanAsync(Guid.NewGuid());
+        var result = await resolver.BuildResolutionPlanAsync(Guid.NewGuid());
 
         result.Success.Should().BeFalse();
         result.ErrorCode.Should().Be(404);
@@ -167,7 +169,7 @@ public sealed class PluginDependencyResolverTests
             .ReturnsAsync([plugin]);
 
         var resolver = CreateResolver();
-        var result   = await resolver.BuildResolutionPlanAsync(plugin.Id);
+        var result = await resolver.BuildResolutionPlanAsync(plugin.Id);
 
         result.Success.Should().BeTrue();
         result.Data!.Steps.Should().HaveCount(1);
@@ -178,13 +180,13 @@ public sealed class PluginDependencyResolverTests
     [Fact]
     public async Task BuildResolutionPlanAsync_WithSatisfiedDependency_StepMarkedAlreadySatisfied()
     {
-        var dep    = MakePlugin("Dep", "2.0.0");
+        var dep = MakePlugin("Dep", "2.0.0");
         var plugin = MakePlugin("App");
         plugin.AddDependency(new PluginDependency
         {
-            PluginId           = plugin.Id,
+            PluginId = plugin.Id,
             DependencyPluginId = dep.Id,
-            MinimumVersion     = "1.0.0"
+            MinimumVersion = "1.0.0"
         });
 
         _mockLoader
@@ -195,7 +197,7 @@ public sealed class PluginDependencyResolverTests
             .ReturnsAsync([plugin, dep]);
 
         var resolver = CreateResolver();
-        var result   = await resolver.BuildResolutionPlanAsync(plugin.Id);
+        var result = await resolver.BuildResolutionPlanAsync(plugin.Id);
 
         result.Success.Should().BeTrue();
         result.Data!.Steps.Should().HaveCount(2);
@@ -209,8 +211,8 @@ public sealed class PluginDependencyResolverTests
     public async Task BuildResolutionPlanAsync_WithConflict_PlanIsNotExecutable()
     {
         var shared = MakePlugin("SharedLib");
-        var a      = MakePlugin("A");
-        var b      = MakePlugin("B");
+        var a = MakePlugin("A");
+        var b = MakePlugin("B");
 
         a.AddDependency(new PluginDependency { PluginId = a.Id, DependencyPluginId = shared.Id, MinimumVersion = "3.0.0" });
         b.AddDependency(new PluginDependency { PluginId = b.Id, DependencyPluginId = shared.Id, MinimumVersion = "1.0.0", MaximumVersion = "1.5.0" });
@@ -225,7 +227,7 @@ public sealed class PluginDependencyResolverTests
             .ReturnsAsync([a, b, shared]);
 
         var resolver = CreateResolver();
-        var result   = await resolver.BuildResolutionPlanAsync(a.Id);
+        var result = await resolver.BuildResolutionPlanAsync(a.Id);
 
         result.Success.Should().BeTrue();
         result.Data!.IsExecutable.Should().BeFalse();

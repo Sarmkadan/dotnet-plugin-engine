@@ -194,12 +194,12 @@ public sealed class PluginEventSubscriber : IPluginEventSubscriber
             foreach (var key in _subscriptions.Keys.ToList())
             {
                 var handlers = _subscriptions[key];
-                handlers.RemoveAll(h => 
+                handlers.RemoveAll(h =>
                 {
                     var assembly = h.Method.DeclaringType?.Assembly;
                     return assembly != null && System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(assembly) == context;
                 });
-                
+
                 if (handlers.Count == 0)
                 {
                     _subscriptions.Remove(key);

@@ -43,7 +43,7 @@ public sealed class MarketplaceBrowserTests
     {
         var service = CreateService();
 
-        var first  = await service.GetCategoriesAsync();
+        var first = await service.GetCategoriesAsync();
         var second = await service.GetCategoriesAsync();
 
         first.Data.Should().BeEquivalentTo(second.Data);
@@ -69,7 +69,7 @@ public sealed class MarketplaceBrowserTests
             .ReturnsAsync(PluginOperationResult<List<MarketplaceEntry>>.CreateSuccess(entries, "ok"));
 
         var service = CreateService();
-        var result  = await service.GetTrendingAsync(5);
+        var result = await service.GetTrendingAsync(5);
 
         result.Success.Should().BeTrue();
         result.Data.Should().HaveCount(1);
@@ -151,7 +151,7 @@ public sealed class MarketplaceBrowserTests
             .ReturnsAsync(PluginOperationResult<List<MarketplaceEntry>>.CreateSuccess([], "ok"));
 
         var service = CreateService();
-        var result  = await service.GetHomePageAsync();
+        var result = await service.GetHomePageAsync();
 
         result.Success.Should().BeTrue();
         result.Data.Should().NotBeNull();

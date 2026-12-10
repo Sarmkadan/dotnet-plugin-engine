@@ -83,12 +83,12 @@ public sealed class HotSwapService : IHotSwapService
 
             var record = new SwapRecord
             {
-                PluginId            = pluginId,
+                PluginId = pluginId,
                 PreviousAssemblyPath = previousPath,
-                NewAssemblyPath     = newAssemblyPath,
-                Success             = true,
-                SwappedAtUtc        = DateTime.UtcNow,
-                Duration            = stopwatch.Elapsed
+                NewAssemblyPath = newAssemblyPath,
+                Success = true,
+                SwappedAtUtc = DateTime.UtcNow,
+                Duration = stopwatch.Elapsed
             };
 
             AppendRecord(pluginId, record);
@@ -99,7 +99,7 @@ public sealed class HotSwapService : IHotSwapService
 
             if (_postSwapCallbacks.TryGetValue(pluginId, out var callback))
             {
-                try   { await callback(newPlugin); }
+                try { await callback(newPlugin); }
                 catch (Exception cbEx)
                 {
                     _logger.LogWarning(cbEx, "Post-swap callback threw for plugin {PluginId}", pluginId);
@@ -117,13 +117,13 @@ public sealed class HotSwapService : IHotSwapService
 
             var failRecord = new SwapRecord
             {
-                PluginId             = pluginId,
+                PluginId = pluginId,
                 PreviousAssemblyPath = previousPath,
-                NewAssemblyPath      = newAssemblyPath,
-                Success              = false,
-                SwappedAtUtc         = DateTime.UtcNow,
-                Duration             = stopwatch.Elapsed,
-                ErrorMessage         = ex.Message
+                NewAssemblyPath = newAssemblyPath,
+                Success = false,
+                SwappedAtUtc = DateTime.UtcNow,
+                Duration = stopwatch.Elapsed,
+                ErrorMessage = ex.Message
             };
             AppendRecord(pluginId, failRecord);
 

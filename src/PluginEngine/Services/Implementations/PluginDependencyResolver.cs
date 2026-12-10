@@ -106,7 +106,7 @@ public sealed class PluginDependencyResolver : IPluginDependencyResolver
             }
 
             var allPlugins = (await _loader.GetAllLoadedPluginsAsync(cancellationToken)).ToList();
-            var pluginMap  = allPlugins.ToDictionary(p => p.Id);
+            var pluginMap = allPlugins.ToDictionary(p => p.Id);
 
             // Collect full transitive closure rooted at this plugin
             var transitive = CollectTransitive(root, pluginMap, new HashSet<Guid>());
@@ -137,21 +137,21 @@ public sealed class PluginDependencyResolver : IPluginDependencyResolver
 
                 return new ResolutionStep
                 {
-                    Order      = order++,
-                    PluginId   = p.Id,
+                    Order = order++,
+                    PluginId = p.Id,
                     PluginName = p.Name,
-                    Version    = p.Version,
-                    Action     = action,
+                    Version = p.Version,
+                    Action = action,
                     IsOptional = dep?.IsOptional ?? false
                 };
             }).ToList();
 
             var plan = new DependencyResolutionPlan
             {
-                RootPluginId    = pluginId,
-                Steps           = steps,
-                Conflicts       = conflicts,
-                GeneratedAtUtc  = DateTime.UtcNow
+                RootPluginId = pluginId,
+                Steps = steps,
+                Conflicts = conflicts,
+                GeneratedAtUtc = DateTime.UtcNow
             };
 
             _logger.LogInformation(
@@ -181,7 +181,7 @@ public sealed class PluginDependencyResolver : IPluginDependencyResolver
     /// <exception cref="DependencyResolutionException">A circular dependency prevents a full ordering.</exception>
     private static List<Plugin> TopologicalSort(List<Plugin> plugins)
     {
-        var idSet    = new HashSet<Guid>(plugins.Select(p => p.Id));
+        var idSet = new HashSet<Guid>(plugins.Select(p => p.Id));
         var inDegree = plugins.ToDictionary(p => p.Id, _ => 0);
         var adjacency = new Dictionary<Guid, List<Guid>>();
 
@@ -205,9 +205,9 @@ public sealed class PluginDependencyResolver : IPluginDependencyResolver
             }
         }
 
-        var queue  = new Queue<Guid>(inDegree.Where(kv => kv.Value == 0).Select(kv => kv.Key));
+        var queue = new Queue<Guid>(inDegree.Where(kv => kv.Value == 0).Select(kv => kv.Key));
         var result = new List<Plugin>();
-        var map    = plugins.ToDictionary(p => p.Id);
+        var map = plugins.ToDictionary(p => p.Id);
 
         while (queue.Count > 0)
         {
@@ -290,8 +290,8 @@ public sealed class PluginDependencyResolver : IPluginDependencyResolver
     private static DependencyConflict? FindConflictInRequirements(
         Guid depId, List<(Plugin Requirer, PluginDependency Dep)> requirements)
     {
-        Version? highestMin  = null;
-        Version? lowestMax   = null;
+        Version? highestMin = null;
+        Version? lowestMax = null;
 
         foreach (var (_, dep) in requirements)
         {
@@ -312,13 +312,13 @@ public sealed class PluginDependencyResolver : IPluginDependencyResolver
         {
             return new DependencyConflict
             {
-                DependencyPluginId  = depId,
-                DependencyName      = requirements[0].Dep.DependencyPluginId.ToString(),
+                DependencyPluginId = depId,
+                DependencyName = requirements[0].Dep.DependencyPluginId.ToString(),
                 ConflictingRequirements = requirements.Select(r => new ConflictingRequirement
                 {
-                    RequiringPluginId   = r.Requirer.Id,
+                    RequiringPluginId = r.Requirer.Id,
                     RequiringPluginName = r.Requirer.Name,
-                    VersionConstraint   = r.Dep.GetVersionConstraint()
+                    VersionConstraint = r.Dep.GetVersionConstraint()
                 }).ToList(),
                 Description = $"Incompatible constraints: minimum required is {highestMin} " +
                               $"but upper bound is {lowestMax}."
