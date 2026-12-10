@@ -20,6 +20,11 @@ public sealed class RemotePluginRegistry : IRemotePluginRegistry
     public const int DefaultSearchLimit = 20;
 
     /// <summary>
+    /// The default maximum size, in bytes, of a single plugin download (100 MiB).
+    /// </summary>
+    public const long DefaultMaxDownloadBytes = 100L * 1024 * 1024;
+
+    /// <summary>
     /// How long search results are kept in the cache before they expire.
     /// </summary>
     private static readonly TimeSpan SearchCacheDuration = TimeSpan.FromHours(1);
@@ -43,6 +48,22 @@ public sealed class RemotePluginRegistry : IRemotePluginRegistry
     private readonly IMemoryCache _cache;
     private readonly ILogger<RemotePluginRegistry> _logger;
     private readonly VersionHelper _versionHelper;
+    private long _maxDownloadBytes = DefaultMaxDownloadBytes;
+
+    /// <summary>
+    /// Gets the largest payload, in bytes, that <see cref="DownloadPluginAsync"/> will accept. A larger download is
+    /// aborted and no file is written. Defaults to <see cref="DefaultMaxDownloadBytes"/>; must be greater than zero.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when the value is not positive.</exception>
+    public long MaxDownloadBytes
+    {
+        get => _maxDownloadBytes;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _maxDownloadBytes = value;
+        }
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RemotePluginRegistry"/> class.
@@ -185,6 +206,13 @@ public sealed class RemotePluginRegistry : IRemotePluginRegistry
     /// <summary>
     /// Downloads a plugin from the registry.
     /// </summary>
+    /// <remarks>
+    /// The download URL is taken from the registry's versions endpoint for <paramref name="version"/>; the latest
+    /// download URL is never substituted. The payload is written to a temporary file in <paramref name="downloadPath"/>
+    /// and moved into place only after it has been received in full within <see cref="MaxDownloadBytes"/>, so a failed
+    /// or oversized download leaves no partial file behind. Returns null, without writing a file, when the plugin name or
+    /// version is not a safe file name, when the registry does not list <paramref name="version"/>, or when the download fails.
+    /// </remarks>
     /// <exception cref="ArgumentException">Thrown when <paramref name="version"/> or <paramref name="downloadPath"/> is null or whitespace.</exception>
     public async Task<string?> DownloadPluginAsync(Guid pluginId, string version, string downloadPath)
     {
@@ -204,19 +232,67 @@ public sealed class RemotePluginRegistry : IRemotePluginRegistry
                 return null;
             }
 
-            using var response = await _httpClient.GetAsync(pluginInfo.DownloadUrl);
+            if (!IsSafeFileNameComponent(pluginInfo.Name) || !IsSafeFileNameComponent(version))
+            {
+                _logger.LogWarning("Refusing to download plugin {PluginId}: name or version is not a safe file name", pluginId);
+                return null;
+            }
+
+            var fileName = Path.Combine(downloadPath, $"{pluginInfo.Name}.{version}.dll");
+            if (!IsInsideDirectory(fileName, downloadPath))
+            {
+                _logger.LogWarning("Refusing to download plugin {PluginId}: target path is outside the download directory", pluginId);
+                return null;
+            }
+
+            var downloadUrl = await GetVersionDownloadUrlAsync(pluginId, version);
+            if (downloadUrl is null)
+            {
+                _logger.LogWarning("Version {Version} of plugin {PluginId} is not listed by the registry", version, pluginId);
+                return null;
+            }
+
+            using var response = await _httpClient.GetAsync(downloadUrl);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogError("Failed to download plugin: {StatusCode}", response.StatusCode);
                 return null;
             }
 
+            if (response.Content.Headers.ContentLength is { } declaredLength && declaredLength > MaxDownloadBytes)
+            {
+                _logger.LogWarning("Plugin {PluginId} download declares {Length} bytes, above the {Limit} byte limit",
+                    pluginId, declaredLength, MaxDownloadBytes);
+                return null;
+            }
+
             Directory.CreateDirectory(downloadPath);
 
-            var fileName = Path.Combine(downloadPath, $"{pluginInfo.Name}.{version}.dll");
-            await using (var fileStream = File.Create(fileName))
+            var tempPath = Path.Combine(downloadPath, $"{Guid.NewGuid():N}.partial");
+            try
             {
-                await response.Content.CopyToAsync(fileStream);
+                bool withinLimit;
+                using (var tempStream = File.Create(tempPath))
+                {
+                    await using var source = await response.Content.ReadAsStreamAsync();
+                    withinLimit = await CopyWithinLimitAsync(source, tempStream, MaxDownloadBytes);
+                }
+
+                if (!withinLimit)
+                {
+                    _logger.LogWarning("Plugin {PluginId} download exceeded the {Limit} byte limit and was aborted",
+                        pluginId, MaxDownloadBytes);
+                    return null;
+                }
+
+                File.Move(tempPath, fileName, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
             }
 
             _logger.LogInformation("Downloaded plugin: {PluginId} v{Version} -> {FilePath}",
@@ -235,6 +311,71 @@ public sealed class RemotePluginRegistry : IRemotePluginRegistry
             _logger.LogInformation("Plugin download for {PluginId} completed in {ElapsedMs} ms",
                 pluginId, stopwatch.ElapsedMilliseconds);
         }
+    }
+
+    /// <summary>
+    /// Resolves the download URL the registry publishes for an exact version of a plugin.
+    /// </summary>
+    /// <returns>The download URL, or null when the registry does not list the version or lists no URL for it.</returns>
+    private async Task<string?> GetVersionDownloadUrlAsync(Guid pluginId, string version)
+    {
+        var versions = await GetVersionsAsync(pluginId);
+        var match = versions.FirstOrDefault(v => string.Equals(v.Version, version, StringComparison.Ordinal));
+
+        if (match is null || string.IsNullOrWhiteSpace(match.DownloadUrl))
+        {
+            return null;
+        }
+
+        return match.DownloadUrl;
+    }
+
+    /// <summary>
+    /// Copies <paramref name="source"/> to <paramref name="destination"/>, stopping as soon as more than
+    /// <paramref name="maxBytes"/> bytes have been read.
+    /// </summary>
+    /// <returns>True when the whole source fit within the limit; otherwise, false.</returns>
+    private static async Task<bool> CopyWithinLimitAsync(Stream source, Stream destination, long maxBytes)
+    {
+        var buffer = new byte[81920];
+        long total = 0;
+        int read;
+
+        while ((read = await source.ReadAsync(buffer)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+            {
+                return false;
+            }
+
+            await destination.WriteAsync(buffer.AsMemory(0, read));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Determines whether a value can be used as a single file name segment: non-blank, free of invalid file name
+    /// characters and free of directory separators.
+    /// </summary>
+    private static bool IsSafeFileNameComponent(string value)
+        => !string.IsNullOrWhiteSpace(value)
+           && value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
+           && value.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) < 0;
+
+    /// <summary>
+    /// Determines whether <paramref name="filePath"/>, after normalization, lies strictly inside <paramref name="directory"/>.
+    /// </summary>
+    private static bool IsInsideDirectory(string filePath, string directory)
+    {
+        var fullDirectory = Path.GetFullPath(directory);
+        var root = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDirectory
+            : fullDirectory + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        return Path.GetFullPath(filePath).StartsWith(root, comparison);
     }
 
     /// <summary>

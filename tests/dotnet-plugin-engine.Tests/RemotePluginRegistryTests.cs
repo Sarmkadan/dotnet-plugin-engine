@@ -1,7 +1,11 @@
 #nullable enable
+using System.Net;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using PluginEngine.Integration;
 using PluginEngine.Utils.Helpers;
@@ -269,6 +273,12 @@ public sealed class RemotePluginRegistryTests
         _httpClientMock.Setup(x => x.GetPluginInfoAsync(pluginId))
             .ReturnsAsync(pluginInfo);
 
+        _httpClientMock.Setup(x => x.GetPluginVersionsAsync(pluginId))
+            .ReturnsAsync(new List<PluginVersionInfo>
+            {
+                new() { Version = version, PublishedAtUtc = DateTime.UtcNow, DownloadUrl = pluginInfo.DownloadUrl! }
+            });
+
         // Act
         var result = await _registry.DownloadPluginAsync(pluginId, version, downloadPath);
 
@@ -415,6 +425,12 @@ public sealed class RemotePluginRegistryTests
 
         _httpClientMock.Setup(x => x.GetPluginInfoAsync(pluginId))
             .ReturnsAsync(pluginInfo);
+
+        _httpClientMock.Setup(x => x.GetPluginVersionsAsync(pluginId))
+            .ReturnsAsync(new List<PluginVersionInfo>
+            {
+                new() { Version = version, PublishedAtUtc = DateTime.UtcNow, DownloadUrl = pluginInfo.DownloadUrl! }
+            });
 
         // Act
         var result = await _registry.DownloadPluginAsync(pluginId, version, downloadPath);
@@ -658,5 +674,272 @@ public sealed class RemotePluginRegistryTests
         metadata.Company.Should().Be("TestCompany");
         metadata.Tags.Should().BeEquivalentTo(new List<string> { "test", "plugin" });
         metadata.LicenseType.Should().Be("MIT");
+    }
+
+    private const string RegistryBaseUrl = "https://registry.test";
+
+    [Theory]
+    [InlineData("../escaped")]
+    [InlineData("nested/escaped")]
+    [InlineData("..\\escaped")]
+    public async Task DownloadPluginAsync_WithTraversalName_ReturnsNullAndWritesNothing(string name)
+    {
+        // Arrange
+        var root = CreateTempRoot();
+        try
+        {
+            var pluginId = Guid.NewGuid();
+            var downloadPath = Path.Combine(root, "plugins");
+            var latest = new PluginInfo
+            {
+                Id = pluginId,
+                Name = name,
+                Version = "1.0.0",
+                DownloadUrl = "https://example.com/plugin.dll"
+            };
+            var handler = CreateRegistryHandler(pluginId, latest);
+            var registry = CreateRegistry(handler, RemotePluginRegistry.DefaultMaxDownloadBytes);
+
+            // Act
+            var result = await registry.DownloadPluginAsync(pluginId, "1.0.0", downloadPath);
+
+            // Assert
+            result.Should().BeNull();
+            Directory.GetFileSystemEntries(root).Should().BeEmpty("nothing may be written inside or outside the download directory");
+            handler.RequestedUrls.Should().NotContain(url => url.StartsWith("https://example.com", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadPluginAsync_WithAbsolutePathName_ReturnsNullAndWritesNothing()
+    {
+        // Arrange
+        var root = CreateTempRoot();
+        try
+        {
+            var pluginId = Guid.NewGuid();
+            var downloadPath = Path.Combine(root, "plugins");
+            var latest = new PluginInfo
+            {
+                Id = pluginId,
+                Name = Path.Combine(root, "absolute-escape"),
+                Version = "1.0.0",
+                DownloadUrl = "https://example.com/plugin.dll"
+            };
+            var registry = CreateRegistry(CreateRegistryHandler(pluginId, latest), RemotePluginRegistry.DefaultMaxDownloadBytes);
+
+            // Act
+            var result = await registry.DownloadPluginAsync(pluginId, "1.0.0", downloadPath);
+
+            // Assert
+            result.Should().BeNull();
+            Directory.GetFileSystemEntries(root).Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadPluginAsync_WithStreamedPayloadAboveLimit_ReturnsNullAndLeavesNoFile()
+    {
+        // Arrange
+        var root = CreateTempRoot();
+        try
+        {
+            var pluginId = Guid.NewGuid();
+            var downloadPath = Path.Combine(root, "plugins");
+            var downloadUrl = "https://example.com/big.dll";
+            var latest = new PluginInfo { Id = pluginId, Name = "BigPlugin", Version = "1.0.0", DownloadUrl = downloadUrl };
+            var handler = CreateRegistryHandler(pluginId, latest, VersionEntry("1.0.0", downloadUrl))
+                .Route(downloadUrl, () => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    // StreamContent declares no length, so the limit must be enforced while copying.
+                    Content = new StreamContent(new MemoryStream(new byte[64]))
+                });
+            var registry = CreateRegistry(handler, maxDownloadBytes: 16);
+
+            // Act
+            var result = await registry.DownloadPluginAsync(pluginId, "1.0.0", downloadPath);
+
+            // Assert
+            result.Should().BeNull();
+            Directory.GetFiles(root, "*", SearchOption.AllDirectories).Should().BeEmpty("the partial download must be removed");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadPluginAsync_WithDeclaredLengthAboveLimit_ReturnsNullWithoutWritingFile()
+    {
+        // Arrange
+        var root = CreateTempRoot();
+        try
+        {
+            var pluginId = Guid.NewGuid();
+            var downloadPath = Path.Combine(root, "plugins");
+            var downloadUrl = "https://example.com/big.dll";
+            var latest = new PluginInfo { Id = pluginId, Name = "BigPlugin", Version = "1.0.0", DownloadUrl = downloadUrl };
+            var handler = CreateRegistryHandler(pluginId, latest, VersionEntry("1.0.0", downloadUrl))
+                .Route(downloadUrl, () => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(new string('x', 64))
+                });
+            var registry = CreateRegistry(handler, maxDownloadBytes: 16);
+
+            // Act
+            var result = await registry.DownloadPluginAsync(pluginId, "1.0.0", downloadPath);
+
+            // Assert
+            result.Should().BeNull();
+            Directory.GetFiles(root, "*", SearchOption.AllDirectories).Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadPluginAsync_WithRequestedOlderVersion_DownloadsThatVersionFromVersionsEndpoint()
+    {
+        // Arrange
+        var root = CreateTempRoot();
+        try
+        {
+            var pluginId = Guid.NewGuid();
+            var downloadPath = Path.Combine(root, "plugins");
+            var latestUrl = "https://example.com/plugin-2.0.0.dll";
+            var olderUrl = "https://example.com/plugin-1.0.0.dll";
+            var latest = new PluginInfo { Id = pluginId, Name = "Downloadable", Version = "2.0.0", DownloadUrl = latestUrl };
+            var handler = CreateRegistryHandler(pluginId, latest,
+                    VersionEntry("1.0.0", olderUrl),
+                    VersionEntry("2.0.0", latestUrl))
+                .Route(latestUrl, () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("v2 payload") })
+                .Route(olderUrl, () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("v1 payload") });
+            var registry = CreateRegistry(handler, RemotePluginRegistry.DefaultMaxDownloadBytes);
+
+            // Act
+            var result = await registry.DownloadPluginAsync(pluginId, "1.0.0", downloadPath);
+
+            // Assert
+            result.Should().Be(Path.Combine(downloadPath, "Downloadable.1.0.0.dll"));
+            (await File.ReadAllTextAsync(result!)).Should().Be("v1 payload");
+            handler.RequestedUrls.Should().NotContain(latestUrl, "the latest download URL must not be used for an older version");
+            Directory.GetFiles(downloadPath).Should().HaveCount(1, "no temporary file may remain after success");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadPluginAsync_WithVersionNotListedByRegistry_ReturnsNullWithoutDownloading()
+    {
+        // Arrange
+        var root = CreateTempRoot();
+        try
+        {
+            var pluginId = Guid.NewGuid();
+            var downloadPath = Path.Combine(root, "plugins");
+            var latestUrl = "https://example.com/plugin-2.0.0.dll";
+            var latest = new PluginInfo { Id = pluginId, Name = "Downloadable", Version = "2.0.0", DownloadUrl = latestUrl };
+            var handler = CreateRegistryHandler(pluginId, latest, VersionEntry("2.0.0", latestUrl));
+            var registry = CreateRegistry(handler, RemotePluginRegistry.DefaultMaxDownloadBytes);
+
+            // Act
+            var result = await registry.DownloadPluginAsync(pluginId, "1.0.0", downloadPath);
+
+            // Assert
+            result.Should().BeNull();
+            handler.RequestedUrls.Should().NotContain(latestUrl);
+            Directory.GetFileSystemEntries(root).Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static string CreateTempRoot()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"plugin-registry-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        return root;
+    }
+
+    private static PluginVersionInfo VersionEntry(string version, string downloadUrl)
+        => new() { Version = version, PublishedAtUtc = DateTime.UtcNow, DownloadUrl = downloadUrl };
+
+    private static FakeRegistryHandler CreateRegistryHandler(Guid pluginId, PluginInfo latest, params PluginVersionInfo[] versions)
+    {
+        return new FakeRegistryHandler()
+            .Route($"{RegistryBaseUrl}/plugins/{pluginId}", () => JsonResponse(latest))
+            .Route($"{RegistryBaseUrl}/plugins/{pluginId}/versions", () => JsonResponse(versions.ToList()));
+    }
+
+    private static RemotePluginRegistry CreateRegistry(HttpMessageHandler handler, long maxDownloadBytes)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["PluginRegistry:BaseUrl"] = RegistryBaseUrl })
+            .Build();
+        // HttpPluginClient currently declares PluginUpdateInfo's required members, so they must be satisfied here.
+        var httpClient = new HttpPluginClient(new HttpClient(handler), NullLogger<HttpPluginClient>.Instance, configuration)
+        {
+            PluginId = Guid.Empty,
+            CurrentVersion = string.Empty,
+            AvailableVersion = string.Empty,
+            DownloadUrl = string.Empty
+        };
+
+        return new RemotePluginRegistry(
+            httpClient,
+            new MemoryCache(new MemoryCacheOptions()),
+            NullLogger<RemotePluginRegistry>.Instance,
+            new VersionHelper(NullLogger<VersionHelper>.Instance))
+        {
+            MaxDownloadBytes = maxDownloadBytes
+        };
+    }
+
+    private static HttpResponseMessage JsonResponse<T>(T value)
+        => new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(value)) };
+
+    /// <summary>
+    /// Serves canned responses keyed by absolute request URL and records every URL requested.
+    /// Unrouted URLs answer 404.
+    /// </summary>
+    private sealed class FakeRegistryHandler : HttpMessageHandler
+    {
+        private readonly Dictionary<string, Func<HttpResponseMessage>> _routes = new(StringComparer.Ordinal);
+
+        public List<string> RequestedUrls { get; } = [];
+
+        public FakeRegistryHandler Route(string url, Func<HttpResponseMessage> respond)
+        {
+            _routes[url] = respond;
+            return this;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var url = request.RequestUri!.ToString();
+            RequestedUrls.Add(url);
+
+            var response = _routes.TryGetValue(url, out var respond)
+                ? respond()
+                : new HttpResponseMessage(HttpStatusCode.NotFound);
+
+            return Task.FromResult(response);
+        }
     }
 }
