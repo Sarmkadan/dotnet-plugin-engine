@@ -98,6 +98,26 @@ public sealed class WebhookConfiguration
             throw new InvalidOperationException("MaxPayloadSizeBytes must be at least 1KB");
         }
 
+        if (RetryPolicy.MaxRetries < 0)
+        {
+            throw new InvalidOperationException("RetryPolicy.MaxRetries must not be negative");
+        }
+
+        if (RetryPolicy.InitialDelayMs < 0)
+        {
+            throw new InvalidOperationException("RetryPolicy.InitialDelayMs must not be negative");
+        }
+
+        if (double.IsNaN(RetryPolicy.BackoffMultiplier) || RetryPolicy.BackoffMultiplier < 1)
+        {
+            throw new InvalidOperationException("RetryPolicy.BackoffMultiplier must be at least 1");
+        }
+
+        if (RetryPolicy.MaxDelayMs < RetryPolicy.InitialDelayMs)
+        {
+            throw new InvalidOperationException("RetryPolicy.MaxDelayMs must be at least InitialDelayMs");
+        }
+
         return true;
     }
 
@@ -172,12 +192,51 @@ public sealed class WebhookRetryPolicy
     public int MaxDelayMs { get; set; } = DefaultMaxDelayMs;
 
     /// <summary>
-    /// Calculates delay for the specified retry attempt.
+    /// When <see langword="true"/>, <see cref="GetDelayForAttempt(int, Func{double})"/> returns a random delay
+    /// in [0, capped delay] (full jitter) instead of the capped exponential delay itself.
     /// </summary>
+    public bool UseJitter { get; set; } = false;
+
+    /// <summary>
+    /// Calculates the capped exponential delay for the specified retry attempt, or a random delay in
+    /// [0, that cap] when <see cref="UseJitter"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="attemptNumber">The 1-based retry attempt number.</param>
+    /// <returns>The delay in milliseconds. Never negative and never greater than <see cref="MaxDelayMs"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="attemptNumber"/> is less than 1.</exception>
     public int GetDelayForAttempt(int attemptNumber)
     {
-        var delay = (int)(InitialDelayMs * Math.Pow(BackoffMultiplier, attemptNumber - 1));
-        return Math.Min(delay, MaxDelayMs);
+        return GetDelayForAttempt(attemptNumber, Random.Shared.NextDouble);
+    }
+
+    /// <summary>
+    /// Calculates the delay for the specified retry attempt, drawing jitter samples from <paramref name="randomSource"/>.
+    /// </summary>
+    /// <param name="attemptNumber">The 1-based retry attempt number.</param>
+    /// <param name="randomSource">
+    /// Returns a value in [0, 1] used to scale the cap when <see cref="UseJitter"/> is <see langword="true"/>.
+    /// Values outside [0, 1] are clamped. Not called when jitter is disabled.
+    /// </param>
+    /// <returns>The delay in milliseconds. Never negative and never greater than <see cref="MaxDelayMs"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="attemptNumber"/> is less than 1.</exception>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="randomSource"/> is <see langword="null"/>.</exception>
+    public int GetDelayForAttempt(int attemptNumber, Func<double> randomSource)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(attemptNumber, 1);
+        ArgumentNullException.ThrowIfNull(randomSource);
+
+        // Compute in double so large attempt numbers saturate to infinity instead of overflowing an int cast.
+        // NaN arises only when InitialDelayMs is 0 and the power is infinite; treat it as no delay.
+        var exponential = InitialDelayMs * Math.Pow(BackoffMultiplier, attemptNumber - 1);
+        var cap = double.IsNaN(exponential) ? 0d : Math.Min(exponential, MaxDelayMs);
+
+        if (!UseJitter)
+        {
+            return (int)cap;
+        }
+
+        var sample = Math.Clamp(randomSource(), 0d, 1d);
+        return (int)(cap * sample);
     }
 
     /// <summary>
