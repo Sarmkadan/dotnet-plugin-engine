@@ -578,6 +578,43 @@ await publisher.PublishAsync(new PluginLoadedEvent
 
 For the full event reference, see [docs/events-guide.md](docs/events-guide.md).
 
+## Webhook Verification
+
+`AddWebhookSupport` registers a singleton `WebhookVerifier` next to `WebhookConfiguration`. It checks incoming requests before they are processed. Set `Secret` (required when `Enabled` is true). `MaxPayloadSizeBytes` caps the body size, and `TimestampTolerance` (default 5 minutes) limits how far the timestamp may differ from the current time in either direction.
+
+```csharp
+services.AddWebhookSupport(config =>
+{
+    config.Enabled = true;
+    config.Secret = secretFromEnvironment;
+    config.WithEventFilters("plugin.created", "plugin.updated");
+});
+
+var verifier = provider.GetRequiredService<WebhookVerifier>();
+var result = verifier.Verify(body, signatureHeader, timestampHeader, DateTimeOffset.UtcNow);
+if (!result.IsValid)
+{
+    // result.Failure says why; reject the request.
+}
+```
+
+The sender must supply two headers. The header names are chosen by the receiver; `X-Webhook-Signature` and `X-Webhook-Timestamp` are used here as examples.
+
+| Header | Format | Example |
+| --- | --- | --- |
+| `X-Webhook-Timestamp` | Decimal Unix time in seconds, no sign or spaces | `1800000000` |
+| `X-Webhook-Signature` | `sha256=` followed by 64 hex characters of the digest (upper or lower case) | `sha256=9f86d081…` |
+
+The signature is HMAC-SHA256 with the UTF-8 bytes of `Secret` as the key, computed over the timestamp header value exactly as sent, then a `.` byte, then the raw request body:
+
+```
+signature = HMAC_SHA256(key = UTF8(Secret), message = timestamp + "." + rawBody)
+```
+
+Pass the raw bytes to `Verify`, not a re-serialized body. Verification stops at the first failing check, in this order: `NotConfigured`, `PayloadTooLarge`, `MissingTimestamp` / `InvalidTimestamp`, `TimestampOutOfTolerance`, `MissingSignature`, `MalformedSignature`, `SignatureMismatch`. Results never include the secret, the signature or the body.
+
+`WebhookConfigurationExtensions.IsEventAllowed(eventType)` checks an event type against `EventFilters`. An empty filter list allows every event type. Otherwise the match is exact and case-sensitive.
+
 ## Dependency Injection
 
 Extension methods register the engine with `Microsoft.Extensions.DependencyInjection`. Every method returns the same `IServiceCollection`, so calls can be chained. All engine services are registered as singletons.

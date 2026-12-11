@@ -48,6 +48,12 @@ public sealed class WebhookConfiguration
     public int MaxPayloadSizeBytes { get; set; } = DefaultMaxPayloadSizeBytes;
 
     /// <summary>
+    /// Maximum difference between a webhook timestamp and the current time, in either direction.
+    /// A negative value rejects every timestamp.
+    /// </summary>
+    public TimeSpan TimestampTolerance { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
     /// HTTP endpoint path for receiving webhooks.
     /// </summary>
     public string EndpointPath { get; set; } = DefaultEndpointPath;
@@ -202,9 +208,32 @@ public static class WebhookConfigurationExtensions
         if (config.IsValid())
         {
             services.AddSingleton(config);
+            services.AddSingleton<WebhookVerifier>();
         }
 
         return services;
+    }
+
+    /// <summary>
+    /// Checks whether an event type passes the configured event filters.
+    /// </summary>
+    /// <param name="config">The webhook configuration holding <see cref="WebhookConfiguration.EventFilters"/>.</param>
+    /// <param name="eventType">The event type to check. Matched ordinally and case-sensitively.</param>
+    /// <returns>
+    /// <see langword="true"/> when no filters are configured or <paramref name="eventType"/> is listed; otherwise <see langword="false"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="config"/> or <paramref name="eventType"/> is <see langword="null"/>.</exception>
+    public static bool IsEventAllowed(this WebhookConfiguration config, string eventType)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(eventType);
+
+        if (config.EventFilters.Count == 0)
+        {
+            return true;
+        }
+
+        return config.EventFilters.Exists(filter => string.Equals(filter, eventType, StringComparison.Ordinal));
     }
 
     /// <summary>
