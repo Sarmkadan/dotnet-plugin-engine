@@ -5,6 +5,9 @@
 // =============================================================================
 
 using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Microsoft.Extensions.Options;
+using PluginEngine.Configuration;
 using PluginEngine.Domain.Entities;
 using PluginEngine.Services.Abstractions;
 
@@ -25,25 +28,53 @@ public sealed class HotReloadService : IHotReloadService
     /// </summary>
     private const int RecentEventsInStatistics = 10;
 
+    /// <summary>
+    /// Path comparison used to match a changed file against a plugin's assembly path.
+    /// </summary>
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     private readonly IPluginLoaderService _pluginLoaderService;
+    private readonly IOptions<PluginEngineOptions> _options;
     private readonly ConcurrentDictionary<Guid, Func<Plugin, Task>> _hotReloadCallbacks = new();
     private readonly ConcurrentDictionary<Guid, HotReloadStatus> _hotReloadStatusMap = new();
     private readonly List<HotReloadEvent> _recentEvents = new();
     private readonly object _recentEventsLock = new();
+    private readonly object _pendingChangesLock = new();
+    private readonly Dictionary<string, CancellationTokenSource> _pendingChanges =
+        new(PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private CancellationTokenSource? _monitoringTokenSource;
     private FileSystemWatcher? _fileSystemWatcher;
+    private ChannelWriter<string>? _reloadWriter;
     private Task? _monitoringTask;
     private string _monitoringDirectory = string.Empty;
 
     /// <summary>Initializes a new instance of the <see cref="HotReloadService"/> class.</summary>
     public HotReloadService(IPluginLoaderService pluginLoaderService)
+        : this(pluginLoaderService, Options.Create(new PluginEngineOptions()))
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="HotReloadService"/> class that watches
+    /// <see cref="PluginEngineOptions.PluginDirectory"/>.
+    /// </summary>
+    /// <param name="pluginLoaderService">The service used to look up and reload loaded plugins.</param>
+    /// <param name="options">The options supplying the plugin directory, the enable flag and the quiet period.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="pluginLoaderService"/> or <paramref name="options"/> is <c>null</c>.</exception>
+    public HotReloadService(IPluginLoaderService pluginLoaderService, IOptions<PluginEngineOptions> options)
     {
         _pluginLoaderService = pluginLoaderService ?? throw new ArgumentNullException(nameof(pluginLoaderService));
+        _options = options ?? throw new ArgumentNullException(nameof(options));
     }
 
     /// <summary>
     /// Starts monitoring for changes and enables hot reload.
     /// </summary>
+    /// <remarks>
+    /// Creates <see cref="PluginEngineOptions.PluginDirectory"/> if it does not exist. Watches it,
+    /// including subdirectories, for <c>*.dll</c> changes.
+    /// </remarks>
     public async Task StartHotReloadMonitoringAsync(CancellationToken cancellationToken = default)
     {
         var newTokenSource = new CancellationTokenSource();
@@ -53,35 +84,70 @@ public sealed class HotReloadService : IHotReloadService
             return;
         }
 
-        _monitoringDirectory = AppContext.BaseDirectory;
-        _fileSystemWatcher = new FileSystemWatcher(_monitoringDirectory, "*.dll");
+        _monitoringDirectory = Path.GetFullPath(_options.Value.PluginDirectory);
+        Directory.CreateDirectory(_monitoringDirectory);
+
+        var reloadChannel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+        lock (_pendingChangesLock)
+        {
+            _reloadWriter = reloadChannel.Writer;
+        }
+
+        _monitoringTask = ProcessReloadRequestsAsync(reloadChannel.Reader, newTokenSource.Token);
+
+        _fileSystemWatcher = new FileSystemWatcher(_monitoringDirectory, "*.dll")
+        {
+            IncludeSubdirectories = true
+        };
 
         _fileSystemWatcher.Changed += OnPluginFileChanged;
+        _fileSystemWatcher.Created += OnPluginFileChanged;
+        _fileSystemWatcher.Renamed += OnPluginFileRenamed;
         _fileSystemWatcher.EnableRaisingEvents = true;
 
-        _monitoringTask = Task.CompletedTask;
         await Task.CompletedTask;
     }
 
     /// <summary>
     /// Stops monitoring for changes.
     /// </summary>
+    /// <remarks>
+    /// Cancels pending debounced changes, completes the reload queue and waits for the reload loop to exit.
+    /// Has no effect when monitoring is not running.
+    /// </remarks>
     public async Task StopHotReloadMonitoringAsync()
     {
-        if (_monitoringTokenSource is null)
+        var tokenSource = _monitoringTokenSource;
+        if (tokenSource is null)
         {
             return;
         }
 
-        _monitoringTokenSource.Cancel();
+        tokenSource.Cancel();
         _fileSystemWatcher?.Dispose();
         _fileSystemWatcher = null;
         _monitoringTokenSource = null;
 
+        lock (_pendingChangesLock)
+        {
+            foreach (var pending in _pendingChanges.Values)
+            {
+                pending.Cancel();
+                pending.Dispose();
+            }
+
+            _pendingChanges.Clear();
+            _reloadWriter?.TryComplete();
+            _reloadWriter = null;
+        }
+
         if (_monitoringTask is not null)
         {
             await _monitoringTask;
+            _monitoringTask = null;
         }
+
+        tokenSource.Dispose();
     }
 
     /// <summary>
@@ -240,7 +306,127 @@ public sealed class HotReloadService : IHotReloadService
 
     private void OnPluginFileChanged(object sender, FileSystemEventArgs e)
     {
-        // File changed event handler - would typically trigger hot reload logic
+        QueueFileChange(e.FullPath);
+    }
+
+    private void OnPluginFileRenamed(object sender, RenamedEventArgs e)
+    {
+        QueueFileChange(e.FullPath);
+    }
+
+    /// <summary>
+    /// Debounces a change to a file: each new event for the same path restarts the quiet period,
+    /// and the path is queued for reload only once no further event arrives within it.
+    /// </summary>
+    private void QueueFileChange(string path)
+    {
+        var quietPeriod = TimeSpan.FromMilliseconds(_options.Value.HotReloadCheckIntervalMs);
+        var pending = new CancellationTokenSource();
+
+        lock (_pendingChangesLock)
+        {
+            if (_reloadWriter is null)
+            {
+                pending.Dispose();
+                return;
+            }
+
+            if (_pendingChanges.Remove(path, out var previous))
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
+
+            _pendingChanges[path] = pending;
+        }
+
+        _ = DispatchAfterQuietPeriodAsync(path, pending, quietPeriod);
+    }
+
+    private async Task DispatchAfterQuietPeriodAsync(string path, CancellationTokenSource pending, TimeSpan quietPeriod)
+    {
+        try
+        {
+            await Task.Delay(quietPeriod, pending.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer event for this path, or monitoring was stopped.
+            return;
+        }
+
+        lock (_pendingChangesLock)
+        {
+            if (!_pendingChanges.TryGetValue(path, out var current) || current != pending)
+            {
+                return;
+            }
+
+            _pendingChanges.Remove(path);
+            pending.Dispose();
+            _reloadWriter?.TryWrite(path);
+        }
+    }
+
+    /// <summary>
+    /// Drains the queue of settled file changes and reloads the plugins loaded from them.
+    /// Runs until the monitoring token is cancelled or the queue is completed.
+    /// </summary>
+    private async Task ProcessReloadRequestsAsync(ChannelReader<string> reader, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var path in reader.ReadAllAsync(cancellationToken))
+            {
+                try
+                {
+                    await ReloadPluginsFromFileAsync(path, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    // A failed plugin lookup must not end monitoring. Reload failures themselves
+                    // are recorded by HotReloadPluginAsync.
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Monitoring was stopped.
+        }
+    }
+
+    private async Task ReloadPluginsFromFileAsync(string path, CancellationToken cancellationToken)
+    {
+        if (!_options.Value.EnableHotReload)
+        {
+            return;
+        }
+
+        var plugins = await _pluginLoaderService.GetAllLoadedPluginsAsync(cancellationToken);
+        var pluginIds = plugins
+            .Where(plugin => IsSameAssemblyPath(plugin.AssemblyPath, path))
+            .Select(plugin => plugin.Id)
+            .ToList();
+
+        foreach (var pluginId in pluginIds)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await HotReloadPluginAsync(pluginId, cancellationToken);
+        }
+    }
+
+    private static bool IsSameAssemblyPath(string assemblyPath, string changedPath)
+    {
+        if (string.IsNullOrWhiteSpace(assemblyPath))
+        {
+            return false;
+        }
+
+        return string.Equals(Path.GetFullPath(assemblyPath), changedPath, PathComparison);
     }
 
     private void RecordHotReloadEvent(HotReloadEvent @event)

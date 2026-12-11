@@ -7,7 +7,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using FluentAssertions;
+using Microsoft.Extensions.Options;
 using Moq;
+using PluginEngine.Configuration;
 using PluginEngine.Domain.Entities;
 using PluginEngine.Services.Abstractions;
 using PluginEngine.Services.Implementations;
@@ -251,5 +253,120 @@ public sealed class HotReloadServiceTests
         await Task.WhenAll(removeTask, registerTask);
 
         // Assert - Should not throw
+    }
+
+    [Fact]
+    public async Task StartHotReloadMonitoringAsync_RapidWritesToPluginFile_ReloadsPluginOnce()
+    {
+        // Arrange
+        const int quietPeriodMs = 300;
+        var pluginDirectory = CreateTempPluginDirectory();
+        var assemblyPath = Path.Combine(pluginDirectory, "Sample.dll");
+        var options = new PluginEngineOptions
+        {
+            PluginDirectory = pluginDirectory,
+            HotReloadCheckIntervalMs = quietPeriodMs
+        };
+        var pluginId = Guid.NewGuid();
+        var reloaded = ArrangeReloadablePlugin(pluginId, assemblyPath);
+        var service = new HotReloadService(_mockPluginLoaderService.Object, Options.Create(options));
+
+        try
+        {
+            await service.StartHotReloadMonitoringAsync();
+
+            // Act - several writes in quick succession, as editors and copy tools produce
+            for (int i = 0; i < 5; i++)
+            {
+                await File.WriteAllBytesAsync(assemblyPath, new byte[] { 0x4D, 0x5A, (byte)i });
+            }
+
+            await reloaded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Task.Delay(quietPeriodMs * 3);
+
+            // Assert
+            _mockPluginLoaderService.Verify(
+                x => x.ReloadPluginAsync(pluginId, It.IsAny<CancellationToken>()),
+                Times.Once);
+        }
+        finally
+        {
+            await service.StopHotReloadMonitoringAsync();
+            Directory.Delete(pluginDirectory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task StartHotReloadMonitoringAsync_EnableHotReloadFalse_DoesNotReloadPlugin()
+    {
+        // Arrange
+        const int quietPeriodMs = 200;
+        var pluginDirectory = CreateTempPluginDirectory();
+        var assemblyPath = Path.Combine(pluginDirectory, "Sample.dll");
+        var options = new PluginEngineOptions
+        {
+            PluginDirectory = pluginDirectory,
+            HotReloadCheckIntervalMs = quietPeriodMs,
+            EnableHotReload = false
+        };
+        var pluginId = Guid.NewGuid();
+        ArrangeReloadablePlugin(pluginId, assemblyPath);
+        var service = new HotReloadService(_mockPluginLoaderService.Object, Options.Create(options));
+
+        try
+        {
+            await service.StartHotReloadMonitoringAsync();
+
+            // Act
+            await File.WriteAllBytesAsync(assemblyPath, new byte[] { 0x4D, 0x5A });
+            await Task.Delay(quietPeriodMs * 5);
+
+            // Assert
+            _mockPluginLoaderService.Verify(
+                x => x.ReloadPluginAsync(pluginId, It.IsAny<CancellationToken>()),
+                Times.Never);
+        }
+        finally
+        {
+            await service.StopHotReloadMonitoringAsync();
+            Directory.Delete(pluginDirectory, recursive: true);
+        }
+    }
+
+    private static string CreateTempPluginDirectory()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "hot-reload-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        return directory;
+    }
+
+    /// <summary>
+    /// Arranges the loader mock so that the plugin at <paramref name="assemblyPath"/> is loaded and reloadable.
+    /// </summary>
+    /// <returns>A task completed when <see cref="IPluginLoaderService.ReloadPluginAsync"/> is called.</returns>
+    private TaskCompletionSource ArrangeReloadablePlugin(Guid pluginId, string assemblyPath)
+    {
+        var plugin = new Plugin
+        {
+            Id = pluginId,
+            Name = "Sample",
+            AssemblyPath = assemblyPath,
+            SupportsHotReload = true,
+            Status = PluginStatus.Loaded
+        };
+        var reloaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        _mockPluginLoaderService
+            .Setup(x => x.GetAllLoadedPluginsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { plugin });
+        _mockPluginLoaderService
+            .Setup(x => x.GetLoadedPluginAsync(pluginId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(plugin);
+        _mockPluginLoaderService
+            .Setup(x => x.ReloadPluginAsync(pluginId, It.IsAny<CancellationToken>()))
+            .Callback(() => reloaded.TrySetResult())
+            .ReturnsAsync(plugin);
+
+        return reloaded;
     }
 }

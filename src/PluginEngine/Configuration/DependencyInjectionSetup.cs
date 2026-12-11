@@ -5,6 +5,7 @@
 // =============================================================================
 
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using PluginEngine.Data.Repositories;
 using PluginEngine.Services.Abstractions;
 using PluginEngine.Services.Implementations;
@@ -36,6 +37,7 @@ public static class DependencyInjectionSetup
 
         // Register configuration
         services.AddSingleton(options);
+        services.AddSingleton<IOptions<PluginEngineOptions>>(Options.Create(options));
 
         // Register repositories
         services.AddSingleton<IPluginRepository, PluginRepository>();
