@@ -137,8 +137,9 @@ public sealed class PluginDiscoveryService
     /// </summary>
     /// <param name="candidates">The plugin candidates to filter.</param>
     /// <param name="filter">The filter criteria; when <c>null</c>, default criteria are applied.</param>
-    /// <returns>A new list containing the candidates that match the filter.</returns>
+    /// <returns>A new list containing the candidates that match the filter. A candidate whose name match exceeds <see cref="PluginDiscoveryFilter.NamePatternTimeout"/> is treated as a non-match.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="candidates"/> is <c>null</c>.</exception>
+    /// <exception cref="ArgumentException">Thrown when <see cref="PluginDiscoveryFilter.NamePattern"/> is not a valid regular expression.</exception>
     public List<PluginCandidateInfo> FilterPlugins(
         List<PluginCandidateInfo> candidates,
         PluginDiscoveryFilter? filter = null)
@@ -147,15 +148,64 @@ public sealed class PluginDiscoveryService
 
         filter ??= new PluginDiscoveryFilter();
 
+        var nameRegex = BuildNameRegex(filter);
+
         return candidates
             .Where(c => filter.ValidOnly ? c.IsValid : true)
             .Where(c => filter.MinimumVersionInfo is null ||
                        c.Version is not null &&
                        _versionHelper.CompareVersions(c.Version, filter.MinimumVersionInfo) >= 0)
-            .Where(c => filter.NamePattern is null ||
-                       System.Text.RegularExpressions.Regex.IsMatch(c.AssemblyName, filter.NamePattern))
+            .Where(c => nameRegex is null || IsNameMatch(nameRegex, c.AssemblyName))
             .Where(c => filter.MaxFileSizeBytes is null || c.FileSize <= filter.MaxFileSizeBytes)
             .ToList();
+    }
+
+    /// <summary>
+    /// Compiles the name pattern of a filter once, validating it up front.
+    /// </summary>
+    private static System.Text.RegularExpressions.Regex? BuildNameRegex(PluginDiscoveryFilter filter)
+    {
+        if (filter.NamePattern is null)
+        {
+            return null;
+        }
+
+        var options = System.Text.RegularExpressions.RegexOptions.CultureInvariant;
+        if (filter.NamePatternIgnoreCase)
+        {
+            options |= System.Text.RegularExpressions.RegexOptions.IgnoreCase;
+        }
+
+        try
+        {
+            return new System.Text.RegularExpressions.Regex(filter.NamePattern, options, filter.NamePatternTimeout);
+        }
+        catch (System.Text.RegularExpressions.RegexParseException ex)
+        {
+            throw new ArgumentException(
+                $"NamePattern is not a valid regular expression: {ex.Message}",
+                nameof(filter),
+                ex);
+        }
+    }
+
+    /// <summary>
+    /// Tests an assembly name against the compiled pattern, treating a match timeout as a non-match.
+    /// </summary>
+    private bool IsNameMatch(System.Text.RegularExpressions.Regex nameRegex, string assemblyName)
+    {
+        try
+        {
+            return nameRegex.IsMatch(assemblyName);
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            _logger.LogWarning(
+                "Name pattern timed out after {Timeout} while matching assembly {AssemblyName}; treated as non-match",
+                nameRegex.MatchTimeout,
+                assemblyName);
+            return false;
+        }
     }
 
     /// <summary>
@@ -396,6 +446,15 @@ public sealed class PluginDiscoveryFilter
     /// Gets or sets the regular expression pattern to filter plugins by name.
     /// </summary>
     public string? NamePattern { get; set; }
+    /// <summary>
+    /// Gets or sets the maximum time a single name match may run. A match that exceeds it is treated as a non-match
+    /// and logged as a warning. Must be positive; the default is 200 milliseconds.
+    /// </summary>
+    public TimeSpan NamePatternTimeout { get; set; } = TimeSpan.FromMilliseconds(200);
+    /// <summary>
+    /// Gets or sets a value that makes <see cref="NamePattern"/> match case-insensitively using invariant culture rules.
+    /// </summary>
+    public bool NamePatternIgnoreCase { get; set; }
     /// <summary>
     /// Gets or sets the maximum allowed file size in bytes for a plugin.
     /// </summary>

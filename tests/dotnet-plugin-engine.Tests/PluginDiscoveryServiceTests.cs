@@ -162,6 +162,96 @@ public class PluginDiscoveryServiceTests
     }
 
     [Fact]
+    public void FilterPlugins_KeepsOnlyMatchingNames_WhenNamePatternIsCaseSensitive()
+    {
+        // Arrange
+        var service = CreateService();
+        var matching = CreateCandidate(isValid: true);
+        matching.AssemblyName = "plugin-alpha";
+        var other = CreateCandidate(isValid: true);
+        other.AssemblyName = "other";
+        var filter = new PluginDiscoveryFilter { NamePattern = "^plugin" };
+
+        // Act
+        var result = service.FilterPlugins(new List<PluginCandidateInfo> { matching, other }, filter);
+
+        // Assert
+        Assert.Single(result);
+        Assert.Same(matching, result[0]);
+    }
+
+    [Fact]
+    public void FilterPlugins_ReturnsNoMatch_WhenNamePatternDiffersOnlyInCaseAndIgnoreCaseIsDisabled()
+    {
+        // Arrange
+        var service = CreateService();
+        var candidate = CreateCandidate(isValid: true);
+        candidate.AssemblyName = "Plugin-Alpha";
+        var filter = new PluginDiscoveryFilter { NamePattern = "^plugin", NamePatternIgnoreCase = false };
+
+        // Act
+        var result = service.FilterPlugins(new List<PluginCandidateInfo> { candidate }, filter);
+
+        // Assert
+        Assert.Empty(result);
+    }
+
+    [Fact]
+    public void FilterPlugins_MatchesRegardlessOfCase_WhenNamePatternIgnoreCaseIsEnabled()
+    {
+        // Arrange
+        var service = CreateService();
+        var candidate = CreateCandidate(isValid: true);
+        candidate.AssemblyName = "Plugin-Alpha";
+        var filter = new PluginDiscoveryFilter { NamePattern = "^plugin", NamePatternIgnoreCase = true };
+
+        // Act
+        var result = service.FilterPlugins(new List<PluginCandidateInfo> { candidate }, filter);
+
+        // Assert
+        Assert.Single(result);
+    }
+
+    [Fact]
+    public void FilterPlugins_ThrowsArgumentException_WhenNamePatternIsInvalid()
+    {
+        // Arrange
+        var service = CreateService();
+        var candidates = new List<PluginCandidateInfo> { CreateCandidate(isValid: true) };
+        var filter = new PluginDiscoveryFilter { NamePattern = "(unclosed" };
+
+        // Act
+        var exception = Assert.Throws<ArgumentException>(() => service.FilterPlugins(candidates, filter));
+
+        // Assert
+        Assert.Contains("NamePattern", exception.Message);
+        Assert.IsType<System.Text.RegularExpressions.RegexParseException>(exception.InnerException);
+    }
+
+    [Fact]
+    public void FilterPlugins_ReturnsNoMatchQuickly_WhenNamePatternExceedsTimeout()
+    {
+        // Arrange
+        var service = CreateService();
+        var candidate = CreateCandidate(isValid: true);
+        candidate.AssemblyName = new string('a', 30) + "!";
+        var filter = new PluginDiscoveryFilter
+        {
+            NamePattern = "(a+)+$",
+            NamePatternTimeout = TimeSpan.FromMilliseconds(50)
+        };
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+        // Act
+        var result = service.FilterPlugins(new List<PluginCandidateInfo> { candidate }, filter);
+
+        // Assert
+        stopwatch.Stop();
+        Assert.Empty(result);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Filtering took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
     public void GetStatistics_ReturnsStatistics_WhenCandidatesListIsNotEmpty()
     {
         // Arrange
