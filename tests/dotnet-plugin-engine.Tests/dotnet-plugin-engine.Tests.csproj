@@ -52,7 +52,6 @@
     <Compile Remove="EnumExtensionsTests.cs" />
     <Compile Remove="ErrorHandlingMiddlewareTests.cs" />
     <Compile Remove="HotSwapServiceExtensionsTests.cs" />
-    <Compile Remove="HotSwapServiceTests.cs" />
     <Compile Remove="HotSwapServiceTestsExtensions.cs" />
     <Compile Remove="HttpPluginClientTests.cs" />
     <Compile Remove="PluginAssemblyJsonExtensionsTests.cs" />
